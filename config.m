@@ -23,7 +23,7 @@ function cfg = config(profile, sequence)
   % 1. Temel proje ve ornekleme bilgileri
   % ---------------------------------------------------------------------
   cfg.project = 'acoustic-dfa-engine';
-  cfg.version = '1.0.0';
+  cfg.version = '1.1.0';
   cfg.fs      = 44100;          % Ornekleme frekansi [Hz]
 
   % Analiz penceresi: fs / 30 = 1470 ornek -> 30 Hz FFT bin araligi.
@@ -93,7 +93,21 @@ function cfg = config(profile, sequence)
   cfg.tx.peak_limit     = 0.98;   % WAV tasmasini onlemek icin tepe siniri
 
   % ---------------------------------------------------------------------
-  % 4. Alis / DSP on ucu parametreleri
+  % 4. Akustik kanal bozulmalari (opsiyonel)
+  % ---------------------------------------------------------------------
+  % channel_sim.m tarafindan uygulanir. Varsayilan olarak kapalidir; demo
+  % ve regresyon testleri gercekci senaryolar icin acabilir.
+  cfg.channel.enabled        = false;
+  cfg.channel.freq_offset_hz = 0;      % osilator/kanal frekans kaymasi
+  cfg.channel.clock_ppm      = 0;      % ornekleme saati uyusmazligi
+  cfg.channel.delay_ms       = 0;      % sabit yayilim gecikmesi
+  cfg.channel.jitter_ms      = 0;      % rastgele baslangic titremesi
+  cfg.channel.echo_delay_ms  = 0;      % cok yollu yanki gecikmesi
+  cfg.channel.echo_gain      = 0;      % yanki kazanci (0..1)
+  cfg.channel.seed           = 4242;   % deterministik jitter tohumu
+
+  % ---------------------------------------------------------------------
+  % 5. Alis / DSP on ucu parametreleri
   % ---------------------------------------------------------------------
   cfg.rx.method            = 'goertzel'; % 'goertzel' | 'fft'
   cfg.rx.use_bandpass      = true;
@@ -105,8 +119,20 @@ function cfg = config(profile, sequence)
   cfg.rx.min_dwell_frames  = 4;          % Kisa yalanci tonlari ele (>=44 ms)
   cfg.rx.remove_dc         = true;
 
+  % Uyarlanabilir spektral taban: hedef tonlarin disinda kalan bant
+  % binlerinden gurultu tabani tahmin edilir. Boylece sabit bir mutlak
+  % esik yerine ortam gurultusune gore karar verilir.
+  cfg.rx.adaptive_floor      = true;
+  cfg.rx.floor_margin_db     = 8.0;   % tepe / gurultu tabani minimum orani
+  cfg.rx.floor_guard_hz      = 90;    % hedef ton cevresinde tabandan cikarilan alan
+  cfg.rx.floor_percentile    = 50;    % bant ici taban tahmini (medyan)
+
+  % Osilator/kanal kaymasina karsi hedef frekans cevresinde arama.
+  cfg.rx.freq_search_hz      = 20;    % +/- arama yarim genisligi [Hz]
+  cfg.rx.freq_search_step_hz = 10;    % arama adimi [Hz]
+
   % ---------------------------------------------------------------------
-  % 5. DFA (Deterministic Finite Automaton) tanimi
+  % 6. DFA (Deterministic Finite Automaton) tanimi
   % ---------------------------------------------------------------------
   seq      = cfg.protocol.sequence;
   nstates  = numel(seq) + 1;
@@ -146,25 +172,39 @@ function cfg = config(profile, sequence)
   cfg.dfa.terminal_accept = true;       % q_accept sonrasi yeni sembol = ihlal
 
   % ---------------------------------------------------------------------
-  % 6. Akustik sizinti tespiti (IDS) esikleri
+  % 7. Akustik sizinti tespiti (IDS) esikleri
   % ---------------------------------------------------------------------
   cfg.ids.min_tonal_frames = 8;    % En az 8 tonlu cerceve
   cfg.ids.min_active_ratio = 0.03; % Sinyal suresinin en az %3'u tonlu
 
   % ---------------------------------------------------------------------
-  % 7. Cikti dosyalari ve gorsellestirme
+  % 8. Monte Carlo analiz parametreleri
   % ---------------------------------------------------------------------
   root = fileparts(mfilename('fullpath'));
   if isempty(root)
     root = pwd;
   end
+  cfg.analysis.signal_trials = 16;   % SNR basina sinyal denemesi
+  cfg.analysis.noise_trials  = 48;   % yanlis alarm icin gurultu denemesi
+  cfg.analysis.snr_sweep     = [12 8 4 0 -4 -8 -12 -16 -20];
+  cfg.analysis.seed          = 20240501;
+  cfg.analysis.output_dir    = fullfile(root, 'out', 'analysis');
+  cfg.analysis.csv_path      = fullfile(cfg.analysis.output_dir, 'detection_analysis.csv');
+  cfg.analysis.json_path     = fullfile(cfg.analysis.output_dir, 'detection_analysis.json');
+  cfg.analysis.png_path      = fullfile(cfg.analysis.output_dir, 'detection_analysis.png');
+
+  % ---------------------------------------------------------------------
+  % 9. Cikti dosyalari ve gorsellestirme
+  % ---------------------------------------------------------------------
   cfg.output.dir              = fullfile(root, 'out', cfg.profile);
   cfg.output.wav_nominal      = fullfile(cfg.output.dir, 'tx_nominal.wav');
   cfg.output.wav_unauthorized = fullfile(cfg.output.dir, 'tx_unauthorized.wav');
   cfg.output.wav_noise        = fullfile(cfg.output.dir, 'ambient_noise.wav');
+  cfg.output.wav_channel      = fullfile(cfg.output.dir, 'rx_channel.wav');
   cfg.output.json_nominal     = fullfile(cfg.output.dir, 'dfa_report.json');
   cfg.output.json_unauthorized= fullfile(cfg.output.dir, 'dfa_report_unauthorized.json');
   cfg.output.json_noise       = fullfile(cfg.output.dir, 'dfa_report_noise.json');
+  cfg.output.json_channel     = fullfile(cfg.output.dir, 'dfa_report_channel.json');
   cfg.output.png_report       = fullfile(cfg.output.dir, 'simulation_report.png');
 
   cfg.plot.enabled     = true;
@@ -176,12 +216,17 @@ function cfg = config(profile, sequence)
   cfg.plot.stft_nfft   = 1024;
 
   % ---------------------------------------------------------------------
-  % 8. Demo senaryolari
+  % 10. Demo senaryolari
   % ---------------------------------------------------------------------
   cfg.demo.snr_sweep        = [12 8 4 0 -4 -8];
   cfg.demo.unauthorized_seq = 'SAE';  % B eksik / protokol ihlali
   cfg.demo.noise_duration   = 3.0;    % IDS ortam taramasi [s]
   cfg.demo.noise_rms        = 0.05;   % Ortam gurultusu RMS
   cfg.demo.noise_seed       = 9001;
+  cfg.demo.channel.freq_offset_hz = 15;
+  cfg.demo.channel.clock_ppm      = 120;
+  cfg.demo.channel.delay_ms       = 18;
+  cfg.demo.channel.echo_delay_ms  = 12;
+  cfg.demo.channel.echo_gain      = 0.28;
 end
 

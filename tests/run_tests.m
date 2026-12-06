@@ -82,7 +82,7 @@ assert(strcmp(R.final_state, 'q_accept'));
 % ---------------------------------------------------------------------
 cfg_bad = cfg;
 cfg_bad.tx.seed = cfg.tx.seed + 7;
-[~, ~] = tx_modulator('SAE', cfg_bad, fullfile(tmpdir, 'bad.wav'));
+[y_bad, ~] = tx_modulator('SAE', cfg_bad, fullfile(tmpdir, 'bad.wav'));
 [sym_bad, info_bad] = dsp_frontend(fullfile(tmpdir, 'bad.wav'), cfg_bad);
 [rpt_bad, ~] = dfa_engine(sym_bad, cfg_bad, info_bad);
 
@@ -104,6 +104,20 @@ audiowrite(fullfile(tmpdir, 'noise.wav'), noise, cfg.fs);
 assert(~info_n.detection.channel_present);
 assert(strcmp(rpt_n.status, 'IDLE'));
 assert(rpt_n.alarm_count == 0);
+
+% Yuksek seviyeli gurultu de yanlis alarm uretmemeli.
+cfg_noisy = cfg;
+cfg_noisy.demo.noise_rms = 0.50;
+for t = 1:5
+  randn('seed', 7000 + t);
+  n_hi = cfg_noisy.demo.noise_rms * randn( ...
+    round(cfg_noisy.demo.noise_duration * cfg_noisy.fs), 1);
+  [sym_hi, info_hi] = dsp_frontend(n_hi, cfg_noisy);
+  [rpt_hi, ~] = dfa_engine(sym_hi, cfg_noisy, info_hi);
+  assert(~info_hi.detection.channel_present);
+  assert(~rpt_hi.accepted);
+  assert(strcmp(rpt_hi.status, 'IDLE'));
+end
 
 % ---------------------------------------------------------------------
 % 6. FFT modu, ultrasonik profil ve dusuk SNR
@@ -128,6 +142,82 @@ cfg_low.tx.snr_db = -8;
 assert(strcmp(rpt_low.status, 'ACCEPT'));
 
 % ---------------------------------------------------------------------
+% 7. Kanal bozulmalari, CRC ve IDS siniflandirmasi
+% ---------------------------------------------------------------------
+assert(crc8('123456789') == 244);          % CRC-8/ATM referans degeri
+assert(rpt.crc8_match);
+assert(rpt.expected_crc8 == crc8('SABE'));
+assert(strcmp(rpt.ids.threat_level, 'authorized'));
+assert(strcmp(rpt_bad.ids.threat_level, 'unauthorized'));
+assert(~rpt_bad.crc8_match);
+assert(strcmp(rpt_n.ids.threat_level, 'clear'));
+
+% Alarmli ama yine de tamamlanan protokol 'suspicious' olmali.
+info_susp = struct('detection', struct('channel_present', true));
+[rpt_susp, ~] = dfa_engine('ASABE', cfg, info_susp);
+assert(strcmp(rpt_susp.status, 'ACCEPT'));
+assert(rpt_susp.alarm_count >= 1);
+assert(strcmp(rpt_susp.ids.threat_level, 'suspicious'));
+
+[y_passthrough, ch_off] = channel_sim(y, cfg);
+assert(isequal(y_passthrough, y));
+assert(~ch_off.enabled);
+
+cfg_ch = cfg;
+cfg_ch.channel.enabled        = true;
+cfg_ch.channel.freq_offset_hz = 15;
+cfg_ch.channel.clock_ppm      = 120;
+cfg_ch.channel.delay_ms       = 18;
+cfg_ch.channel.jitter_ms      = 2;
+cfg_ch.channel.echo_delay_ms  = 12;
+cfg_ch.channel.echo_gain      = 0.28;
+
+[y_ch, ch_meta] = channel_sim(y, cfg_ch);
+assert(ch_meta.enabled);
+assert(ch_meta.delay_samples > 0);
+assert(numel(y_ch) > numel(y));
+
+[sym_ch, info_ch] = dsp_frontend(y_ch, cfg_ch);
+info_ch.channel = ch_meta;
+[rpt_ch, ~] = dfa_engine(sym_ch, cfg_ch, info_ch);
+
+assert(strcmp(rpt_ch.status, 'ACCEPT'));
+assert(strcmp(rpt_ch.observed_sequence, 'SABE'));
+assert(rpt_ch.alarm_count == 0);
+assert(rpt_ch.crc8_match);
+assert(strcmp(rpt_ch.ids.threat_level, 'authorized'));
+assert(any(isfinite(info_ch.tonal_snr_db)));
+
+% Bozulma, gecersiz protokolu gecerli hale getirmemeli.
+[y_bad_ch, ch_bad_meta] = channel_sim(y_bad, cfg_ch);
+[sym_bad_ch, info_bad_ch] = dsp_frontend(y_bad_ch, cfg_ch);
+info_bad_ch.channel = ch_bad_meta;
+[rpt_bad_ch, ~] = dfa_engine(sym_bad_ch, cfg_ch, info_bad_ch);
+assert(strcmp(rpt_bad_ch.status, 'REJECT'));
+assert(rpt_bad_ch.alarm_count >= 1);
+assert(strcmp(rpt_bad_ch.ids.threat_level, 'unauthorized'));
+
+% ---------------------------------------------------------------------
+% 8. Ozel protokol ve Monte Carlo analiz fonksiyonu
+% ---------------------------------------------------------------------
+cfg_custom = config('audible', 'SAE');
+assert(numel(cfg_custom.dfa.state_names) == 4);
+assert(cfg_custom.dfa.delta(2,2) == 3);   % A: q1 -> q2
+assert(cfg_custom.dfa.delta(3,4) == 4);   % E: q2 -> q_accept
+
+[y_custom, ~] = tx_modulator('SAE', cfg_custom);
+[sym_custom, info_custom] = dsp_frontend(y_custom, cfg_custom);
+[rpt_custom, ~] = dfa_engine(sym_custom, cfg_custom, info_custom);
+assert(strcmp(rpt_custom.status, 'ACCEPT'));
+assert(strcmp(rpt_custom.observed_sequence, 'SAE'));
+
+r_mc = monte_carlo_ids(cfg, [8 0], 3, 5);
+assert(isequal(size(r_mc.p_detect), [1, 2]));
+assert(all(r_mc.p_detect >= 0.5));
+assert(all(r_mc.p_false_alarm_ids <= 0.2));
+assert(all(isfinite(r_mc.mean_tonal_frames)));
+
+% ---------------------------------------------------------------------
 % Temizlik ve ozet
 % ---------------------------------------------------------------------
 rmdir(tmpdir, 's');
@@ -137,3 +227,6 @@ printf(' nominal=%s | unauthorized=%s (%d alarm) | noise=%s\n', ...
        rpt.status, rpt_bad.status, rpt_bad.alarm_count, rpt_n.status);
 printf(' fft=%s | ultrasonic=%s | snr=-8dB=%s\n', ...
        rpt_fft.status, rpt_us.status, rpt_low.status);
+printf(' channel=%s | custom=%s | mc_detect=%.2f/%.2f | crc8=%d\n', ...
+       rpt_ch.status, rpt_custom.status, r_mc.p_detect(1), ...
+       r_mc.p_detect(2), crc8('123456789'));

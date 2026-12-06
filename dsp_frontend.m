@@ -11,8 +11,8 @@ function [symbols, info] = dsp_frontend(signal_in, cfg)
 %     1) DC kaldirma, opsiyonel Butterworth bant geciren filtre
 %     2) Ortusen cercevelere bolme (frame_len / hop_len)
 %     3) Hamming penceresi
-%     4) Hedef frekanslarda Goertzel (veya FFT bin) gucu
-%     5) Tepeden diger tonlara oran + tepe guc payi ile ton tespiti
+%     4) Hedef frekanslarda Goertzel (veya FFT bin) gucu; +/- frekans arama
+%     5) Tepeden diger tonlara oran + tepe guc payi + gurultu tabani ile ton
 %     6) 3 cercevelik majority filtresi ve minimum dwell suresi
 %
 %   Not: Goertzel, signal paketinde bulunmadigi icin lib/goertzel_power.m
@@ -86,13 +86,29 @@ function [symbols, info] = dsp_frontend(signal_in, cfg)
 
   % ---------------------------------------------------------------------
   % 4. Hedef frekanslarda guc: Goertzel veya FFT
+  %    Goertzel modunda +/- arama ile osilator kaymasi tolere edilir.
   % ---------------------------------------------------------------------
   K = numel(cfg.freqs);
   method = lower(cfg.rx.method);
+  best_shift = zeros(K, F);
 
   switch method
     case 'goertzel'
-      P = goertzel_power(Xw, cfg.freqs, cfg.fs);
+      search_hz = field_default(cfg.rx, 'freq_search_hz', 0);
+      step_hz   = field_default(cfg.rx, 'freq_search_step_hz', 10);
+
+      if search_hz > 0 && step_hz > 0
+        offsets = -search_hz:step_hz:search_hz;
+        P = -inf(K, F);
+        for oi = 1:numel(offsets)
+          Pc = goertzel_power(Xw, cfg.freqs + offsets(oi), cfg.fs);
+          better = Pc > P;
+          P(better) = Pc(better);
+          best_shift(better) = offsets(oi);
+        end
+      else
+        P = goertzel_power(Xw, cfg.freqs, cfg.fs);
+      end
 
     case 'fft'
       nfft = N;
@@ -112,6 +128,7 @@ function [symbols, info] = dsp_frontend(signal_in, cfg)
   % 5. Ton tespiti: mutlak guc yerine spektral belirginlik kullanilir.
   %    prom_db : tepe tonun diger hedef tonlara guc orani [dB]
   %    frac    : tepe tonun dort hedef tonun toplam gucundeki payi
+  %    floor   : hedef disi bant binlerinden tahmin edilen gurultu tabani
   % ---------------------------------------------------------------------
   [peak, idx] = max(P, [], 1);
   total       = sum(P, 1) + eps;
@@ -120,8 +137,45 @@ function [symbols, info] = dsp_frontend(signal_in, cfg)
   prom_db     = 10 * log10(max(prominence, eps));
   peak_frac   = peak ./ total;
 
+  % Secilen hedefin gercek (kaymis) frekansi.
+  est_freq = cfg.freqs(idx) + best_shift(sub2ind(size(best_shift), idx, 1:F));
+
+  % Uyarlanabilir taban: hedef tonlarin cevresini disarida birakarak
+  % bant icindeki diger FFT binlerinin yuzdelik dilimini al.
+  noise_floor = nan(1, F);
+  tonal_snr_db = nan(1, F);
+  floor_ok = true(1, F);
+
+  if field_default(cfg.rx, 'adaptive_floor', false)
+    guard_hz = field_default(cfg.rx, 'floor_guard_hz', 90);
+    pct      = field_default(cfg.rx, 'floor_percentile', 50);
+    margin   = field_default(cfg.rx, 'floor_margin_db', 8);
+
+    Xf = fft(Xw, N, 1);
+    fg = (0:N-1)' * cfg.fs / N;
+    band_mask = (fg >= cfg.band(1)) & (fg <= cfg.band(2));
+
+    for k = 1:K
+      band_mask = band_mask & (abs(fg - cfg.freqs(k)) > guard_hz);
+    end
+
+    if sum(band_mask) >= 3
+      V = sort(abs(Xf(band_mask, :)).^2, 1);
+      m = size(V, 1);
+      q = round(pct / 100 * (m - 1)) + 1;
+      q = max(1, min(m, q));
+      noise_floor = V(q, :);
+      noise_floor = max(noise_floor, eps);
+    else
+      noise_floor = max(median(P, 1), eps);
+    end
+
+    tonal_snr_db = 10 * log10(peak ./ noise_floor);
+    floor_ok     = tonal_snr_db >= margin;
+  end
+
   frame_active = (prom_db >= cfg.rx.min_prominence_db) & ...
-                 (peak_frac >= cfg.rx.min_peak_fraction);
+                 (peak_frac >= cfg.rx.min_peak_fraction) & floor_ok;
 
   sym_frame = zeros(1, F);
   sym_frame(frame_active) = idx(frame_active);
@@ -151,7 +205,7 @@ function [symbols, info] = dsp_frontend(signal_in, cfg)
   % ---------------------------------------------------------------------
   frame_times    = ((0:F-1) * cfg.hop_len + (N-1)/2) / cfg.fs;
   dominant_freq  = nan(1, F);
-  dominant_freq(tonal) = cfg.freqs(sym_final(tonal));
+  dominant_freq(tonal) = est_freq(tonal);
 
   active_frames = sum(tonal);
   active_ratio  = active_frames / F;
@@ -182,6 +236,10 @@ function [symbols, info] = dsp_frontend(signal_in, cfg)
   info.prominence      = prominence;
   info.prominence_db   = prom_db;
   info.peak_fraction   = peak_frac;
+  info.noise_floor     = noise_floor;
+  info.tonal_snr_db    = tonal_snr_db;
+  info.floor_ok        = floor_ok;
+  info.estimated_freq  = est_freq;
   info.frame_active    = frame_active;
   info.dominant_index  = sym_final;
   info.dominant_freq   = dominant_freq;
@@ -239,6 +297,15 @@ function out = minimum_dwell(v, min_len)
       out(i:j) = 0;
     end
     i = j + 1;
+  end
+end
+
+function value = field_default(s, name, default)
+% Eski cfg yapilariyla geriye donuk uyumluluk icin guvenli alan okuma.
+  if isstruct(s) && isfield(s, name) && ~isempty(s.(name))
+    value = s.(name);
+  else
+    value = default;
   end
 end
 

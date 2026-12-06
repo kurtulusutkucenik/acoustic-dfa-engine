@@ -1,0 +1,46 @@
+name: octave-ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Octave and plotting dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y octave octave-signal gnuplot
+
+      - name: Version information
+        run: |
+          octave-cli --version | head -n 2
+          octave-cli --no-gui --eval "pkg load signal; disp(pkg('list','signal'){1}.version)"
+
+      - name: Regression tests
+        working-directory: tests
+        run: octave-cli --no-gui --eval "run_tests"
+
+      - name: Audible end-to-end simulation
+        run: octave-cli --no-gui --eval "main_sim"
+
+      - name: Ultrasonic end-to-end simulation
+        env:
+          DFA_PROFILE: ultrasonic
+        run: octave-cli --no-gui --eval "main_sim"
+
+      - name: Upload generated artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: octave-artifacts
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 14

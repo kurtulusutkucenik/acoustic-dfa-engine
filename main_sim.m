@@ -10,6 +10,7 @@
 %     2) Yetkisiz/eksik SAE mesaji: DFA ihlal alarmi (red)
 %     3) Yalnizca ortam gurultusu: IDS yanlis pozitif kontrolu
 %     4) SNR supurme tablosu: dayaniklilik siniri
+%     5) Kanal bozulmalari: frekans/saat kaymasi, gecikme, yanki
 %
 %   Ciktilar: out/*.wav, out/*.json, out/simulation_report.png
 
@@ -71,8 +72,11 @@ printf(' RX symbols (RLE): %s\n', compact_sequence(rx_symbols));
 
 [report, trace, json_txt] = dfa_engine(rx_symbols, cfg, rx_info, ...
                                        cfg.output.json_nominal);
-printf(' DFA: status=%s | final=%s | accepted=%d | alarms=%d\n', ...
-       report.status, report.final_state, report.accepted, report.alarm_count);
+printf(' DFA: status=%s | final=%s | accepted=%d | alarms=%d | threat=%s\n', ...
+       report.status, report.final_state, report.accepted, ...
+       report.alarm_count, report.ids.threat_level);
+printf(' CRC8: expected=%d observed=%d match=%d\n', ...
+       report.expected_crc8, report.observed_crc8, report.crc8_match);
 printf('      observed=%s | reason=%s\n', ...
        report.observed_sequence, report.decision_reason);
 if report.alarm_count > 0
@@ -111,9 +115,13 @@ cfg_bad.tx.seed = cfg.tx.seed + 7;
 printf(' TX : %s (%d symbols), WAV -> %s\n', ...
        bad_meta.symbols, numel(bad_meta.symbols), cfg.output.wav_unauthorized);
 printf(' RX : %s\n', compact_sequence(bad_symbols));
-printf(' DFA: status=%s | final=%s | accepted=%d | alarms=%d\n', ...
+printf(' DFA: status=%s | final=%s | accepted=%d | alarms=%d | threat=%s\n', ...
        bad_report.status, bad_report.final_state, ...
-       bad_report.accepted, bad_report.alarm_count);
+       bad_report.accepted, bad_report.alarm_count, ...
+       bad_report.ids.threat_level);
+printf(' CRC8: expected=%d observed=%d match=%d\n', ...
+       bad_report.expected_crc8, bad_report.observed_crc8, ...
+       bad_report.crc8_match);
 for k = 1:bad_report.alarm_count
   printf('      alarm[%d]: %s\n', k, bad_report.alarms{k});
 end
@@ -141,9 +149,9 @@ printf(' IDS : tonal_frames=%d/%d (%.2f%%), channel_present=%d\n', ...
        noise_info.detection.active_frames, noise_info.detection.total_frames, ...
        100*noise_info.detection.active_ratio, ...
        noise_info.detection.channel_present);
-printf(' DFA : status=%s | observed="%s" | alarms=%d\n', ...
+printf(' DFA : status=%s | observed="%s" | alarms=%d | threat=%s\n', ...
        noise_report.status, noise_report.observed_sequence, ...
-       noise_report.alarm_count);
+       noise_report.alarm_count, noise_report.ids.threat_level);
 printf(' JSON -> %s\n', cfg.output.json_noise);
 disp(noise_json);
 
@@ -169,9 +177,48 @@ for snr = cfg.demo.snr_sweep
 end
 
 % -----------------------------------------------------------------------
-% 5. Uretilen dosyalar
+% 5. Kanal bozulmalari: frekans/saat kaymasi, gecikme ve yanki
 % -----------------------------------------------------------------------
-printf('\n[5] ARTIFACTS\n');
+printf('\n[5] CHANNEL IMPAIRMENTS\n');
+printf('--------------------------------------------------------------\n');
+
+cfg_ch = cfg;
+cfg_ch.channel.enabled        = true;
+cfg_ch.channel.freq_offset_hz = cfg.demo.channel.freq_offset_hz;
+cfg_ch.channel.clock_ppm      = cfg.demo.channel.clock_ppm;
+cfg_ch.channel.delay_ms       = cfg.demo.channel.delay_ms;
+cfg_ch.channel.jitter_ms      = 2.0;
+cfg_ch.channel.echo_delay_ms  = cfg.demo.channel.echo_delay_ms;
+cfg_ch.channel.echo_gain      = cfg.demo.channel.echo_gain;
+
+[tx_clean, ~] = tx_modulator(cfg.protocol.sequence, cfg_ch);
+[rx_channel, channel_meta] = channel_sim(tx_clean, cfg_ch);
+audiowrite(cfg.output.wav_channel, rx_channel, cfg.fs);
+
+[sym_channel, info_channel] = dsp_frontend(rx_channel, cfg_ch);
+info_channel.channel = channel_meta;
+[rpt_channel, ~, json_channel] = dfa_engine(sym_channel, cfg_ch, ...
+                                             info_channel, ...
+                                             cfg.output.json_channel);
+
+printf(' Kanal: df=%+.1f Hz | clock=%+.0f ppm | delay=%d samples | echo=%.2f@%.0f ms\n', ...
+       channel_meta.freq_offset_hz, channel_meta.clock_ppm, ...
+       channel_meta.delay_samples, channel_meta.echo_gain, ...
+       channel_meta.echo_delay_ms);
+printf(' RX  : %s | estimated mean freq=%.1f Hz\n', ...
+       compact_sequence(sym_channel), ...
+       mean(info_channel.estimated_freq(isfinite(info_channel.estimated_freq))));
+printf(' DFA : status=%s | final=%s | observed=%s | alarms=%d | threat=%s\n', ...
+       rpt_channel.status, rpt_channel.final_state, ...
+       rpt_channel.observed_sequence, rpt_channel.alarm_count, ...
+       rpt_channel.ids.threat_level);
+printf(' JSON -> %s\n', cfg.output.json_channel);
+disp(json_channel);
+
+% -----------------------------------------------------------------------
+% 6. Uretilen dosyalar
+% -----------------------------------------------------------------------
+printf('\n[6] ARTIFACTS\n');
 printf('--------------------------------------------------------------\n');
 files = dir(fullfile(cfg.output.dir, '*'));
 for k = 1:numel(files)

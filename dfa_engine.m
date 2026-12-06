@@ -16,6 +16,7 @@ function [report, trace, json_txt] = dfa_engine(symbols, cfg, info, json_path)
 %     * Ardışık ayni semboller debounce edilir (cerceve tekrarlari).
 %     * Yalnizca S -> A -> B -> E dizisi q_accept durumuna ulasir.
 %     * q_accept terminaldir; sonrasinda gelen farkli sembol ihlal sayilir.
+%     * CRC-8/ATM parmak izi ve IDS tehdit sinifi rapora eklenir.
 %
 %   report    : JSON'a yazilan durum/alarm ozeti (struct)
 %   trace     : zaman ekseninde durum izi (gorsellestirme icin)
@@ -127,6 +128,9 @@ function [report, trace, json_txt] = dfa_engine(symbols, cfg, info, json_path)
   end
 
   accepted = (state == cfg.dfa.accept_state);
+  expected_crc = crc8(seq);
+  observed_crc = crc8(observed);
+  crc_match    = ~isempty(observed) && (observed_crc == expected_crc);
 
   % ---------------------------------------------------------------------
   % Karar / rapor
@@ -155,6 +159,32 @@ function [report, trace, json_txt] = dfa_engine(symbols, cfg, info, json_path)
     end
   end
 
+  % IDS siniflandirmasi: kanal var mi, protokol yetkili mi?
+  if isfield(info, 'detection') && isfield(info.detection, 'channel_present')
+    channel_present = logical(info.detection.channel_present);
+  else
+    channel_present = ~isempty(observed);
+  end
+
+  if ~channel_present
+    threat_level = 'clear';
+  elseif accepted && isempty(alarms)
+    threat_level = 'authorized';
+  elseif accepted
+    threat_level = 'suspicious';   % tamamlandi ama ihlal/alarm gecmisi var
+  elseif ~isempty(alarms)
+    threat_level = 'unauthorized';
+  else
+    threat_level = 'suspicious';   % eksik/yarim protokol
+  end
+
+  ids = struct();
+  ids.channel_present = channel_present;
+  ids.protocol_status = status;
+  ids.threat_level    = threat_level;
+  ids.alarm_count     = numel(alarms);
+  ids.crc8_match      = crc_match;
+
   trace = struct();
   trace.state_ids          = states;
   trace.state_names        = cell(1, L);
@@ -178,7 +208,10 @@ function [report, trace, json_txt] = dfa_engine(symbols, cfg, info, json_path)
   dfa_info.terminal       = logical(cfg.dfa.terminal_accept);
 
   report = struct();
-  report.protocol             = 'ACOUSTIC-DFA/1.0';
+  report.protocol             = 'ACOUSTIC-DFA/1.1';
+  if isfield(cfg, 'version')
+    report.engine_version     = cfg.version;
+  end
   report.timestamp            = datestr(now, 'yyyy-mm-ddTHH:MM:SS');
   report.status               = status;
   report.accepted             = logical(accepted);
@@ -186,6 +219,9 @@ function [report, trace, json_txt] = dfa_engine(symbols, cfg, info, json_path)
   report.final_state_id       = state;
   report.expected_sequence    = seq;
   report.observed_sequence    = observed;
+  report.expected_crc8        = expected_crc;
+  report.observed_crc8        = observed_crc;
+  report.crc8_match           = crc_match;
   report.frame_symbols        = symbols;
   report.frame_count          = L;
   report.tonal_symbol_count   = sum(symbols ~= idle);
@@ -194,6 +230,7 @@ function [report, trace, json_txt] = dfa_engine(symbols, cfg, info, json_path)
   report.alarm_count          = numel(alarms);
   report.alarms               = alarms;
   report.decision_reason      = reason;
+  report.ids                  = ids;
   report.dfa_info             = dfa_info;
 
   if isfield(info, 'detection')
@@ -207,6 +244,12 @@ function [report, trace, json_txt] = dfa_engine(symbols, cfg, info, json_path)
   end
   if isfield(info, 'source')
     report.source = info.source;
+  end
+  if isfield(info, 'channel')
+    report.channel = info.channel;
+  end
+  if isfield(info, 'tonal_snr_db') && any(isfinite(info.tonal_snr_db))
+    report.tonal_snr_db_mean = mean(info.tonal_snr_db(isfinite(info.tonal_snr_db)));
   end
 
   json_txt = jsonencode(report);
