@@ -60,7 +60,7 @@
 - [x] `analysis/run_analysis.m`: Kanonik AWGN geçişine ek olarak frekans kayması + saat hatası + yankı + jitter içeren ikinci Monte Carlo geçişi eklendi; `detection_analysis_channel.csv`, JSON `channel_pass` ve karşılaştırmalı PNG eğrisi üretiliyor.
 - [x] `config.m`: `cfg.loopback.*` ve `cfg.analysis.channel*` parametreleri eklendi; sürüm `1.4.0`.
 - [x] `tests/run_tests.m`: Sim ve dosya loopback'te `ACCEPT` + sync + JSON, kalibrasyon önerilerinin mevcut eşiklerin altına düşmemesi, kanal geçişli Monte Carlo ve akustik guard dolması (birleşik tekrarlı nibble) regresyonu eklendi.
-- [x] Doğrulama: `make test` / `make verify` yeşil; `loopback sim=ACCEPT`, `file=ACCEPT`; kalibrasyon önerileri üretiliyor; `mc_channel=[1 1]`; CI run `47710593702` başarılı. Gerçek donanım doğrulaması (Smartlink GK60 Pro USB mikrofon + PCH analog hoparlör, source %150 / sink %100): `loopback live=ACCEPT payload=DEADBEEF CRC=OK`, `sync=1`, `236/515` tonlu çerçeve.
+- [x] Doğrulama: `make test` / `make verify` yeşil; `loopback sim=ACCEPT`, `file=ACCEPT`; kalibrasyon önerileri üretiliyor; `mc_channel=[1 1]`; CI run `47710593702` başarılı. Gerçek donanım doğrulaması (Smartlink GK60 Pro USB mikrofon + PCH analog hoparlör, source %150 / sink %100): `loopback live=ACCEPT payload=DEADBEEF CRC=OK`, `sync=1`, `236/515` tonlu çerçeve; düzeltme sonrası CI run `47713130793` başarılı.
 
 ## Faz 4: Diğer Projelerle Köprü (JSON / CLI Entegrasyonu) (Tamamlandı — 2026-12-07)
 **Hedef:** Motoru otonom ajan veya güvenlik izleme altyapılarına bağlanabilir hale getirmek.
@@ -78,5 +78,5 @@
 | 2026-12-07 | v0.1 | Tamamlandı | Baseline commit `cf33c4c`; CI ve regresyon testleri yeşil. |
 | 2026-12-07 | Faz 1 | Tamamlandı | 16-ary payload çerçevesi + gömülü CRC-8; `make verify` yeşil, −12 dB'e kadar `integrity_ok`. |
 | 2026-12-07 | Faz 2 | Tamamlandı | `PQP` preamble + kayan pencere senkronizasyonu; `capture=6/6`, `make verify` yeşil. |
-| 2026-12-07 | Faz 3 | Tamamlandı | Sim/file loopback + oda gürültüsü kalibrasyonu + kanal geçişli Monte Carlo; `make verify` yeşil, CI `47710593702` başarılı. Gerçek USB mikrofon + dahili hoparlör canlı döngü: `ACCEPT`, `DEADBEEF`, CRC OK; akustik birleşik tekrarlı nibble regresyonu eklendi. |
+| 2026-12-07 | Faz 3 | Tamamlandı | Sim/file loopback + oda gürültüsü kalibrasyonu + kanal geçişli Monte Carlo; `make verify` yeşil, CI `47710593702`/`47713130793` başarılı. Gerçek USB mikrofon + dahili hoparlör canlı döngü: `ACCEPT`, `DEADBEEF`, CRC OK; akustik birleşik tekrarlı nibble regresyonu eklendi. |
 | 2026-12-07 | Faz 4 | Tamamlandı | `cli_listen` tek satır JSON telemetrisi (file/live/auto, hata sözleşmesi, isteğe bağlı dosya çıktıları); `make verify` yeşil, CI `47711928498` başarılı; sürüm `1.5.0`; gerçek mikrofon canlı kayıt `ACCEPT`/`DEADBEEF`. |
