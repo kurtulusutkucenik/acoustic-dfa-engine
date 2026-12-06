@@ -29,16 +29,16 @@ analysis:
 	$(OCTAVE) $(OCTAVE_FLAGS) --eval "run('analysis/run_analysis.m')"
 
 loopback:
-	$(OCTAVE) $(OCTAVE_FLAGS) --eval "addpath('tools'); loopback_test('mode','sim')"
+	$(OCTAVE) $(OCTAVE_FLAGS) --eval "addpath('tools'); loopback_test('mode','sim');"
 
 loopback-live:
-	$(OCTAVE) $(OCTAVE_FLAGS) --eval "addpath('tools'); loopback_test('mode','live')"
+	$(OCTAVE) $(OCTAVE_FLAGS) --eval "addpath('tools'); loopback_test('mode','live');"
 
 calib:
-	$(OCTAVE) $(OCTAVE_FLAGS) --eval "addpath('tools'); calibrate_noise()"
+	$(OCTAVE) $(OCTAVE_FLAGS) --eval "addpath('tools'); calibrate_noise();"
 
 calib-live:
-	$(OCTAVE) $(OCTAVE_FLAGS) --eval "addpath('tools'); calibrate_noise('record',true)"
+	$(OCTAVE) $(OCTAVE_FLAGS) --eval "addpath('tools'); calibrate_noise('record',true);"
 
 verify: test
 	$(OCTAVE) $(OCTAVE_FLAGS) --eval "main_sim"
