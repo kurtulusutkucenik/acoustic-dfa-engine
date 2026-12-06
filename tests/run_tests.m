@@ -15,6 +15,7 @@ tests_dir  = fileparts(this_file);
 root       = fileparts(tests_dir);
 addpath(root);
 addpath(fullfile(root, 'lib'));
+addpath(fullfile(root, 'tools'));
 
 assert(exist('OCTAVE_VERSION', 'builtin') == 5 || ...
        exist('OCTAVE_VERSION', 'builtin') == 1, ...
@@ -422,6 +423,61 @@ assert(strcmp(rpt_req.status, 'REJECT'));
 assert(strcmp(rpt_req.ids.threat_level, 'unauthorized'));
 
 % ---------------------------------------------------------------------
+% 11. Faz 3: loopback araci + oda gurultusu kalibrasyonu
+% ---------------------------------------------------------------------
+
+% 11a. Sim loopback: sabit on gecikme + kanal -> ACCEPT + preamble kilidi
+res_lb = loopback_test('mode', 'sim', 'profile', 'audible', ...
+                       'payload', '0xDEADBEEF', 'lead', 0.8, ...
+                       'snr', 10, 'channel', true, 'seed', 2024, ...
+                       'out', fullfile(tmpdir, 'loopback.json'), ...
+                       'quiet', true);
+assert(strcmp(res_lb.status, 'ACCEPT'));
+assert(res_lb.accepted);
+assert(res_lb.integrity_ok);
+assert(strcmp(res_lb.payload_hex, 'DEADBEEF'));
+assert(res_lb.sync.found);
+assert(res_lb.sync.start_aligned);
+assert(abs(res_lb.lead_sec - 0.8) < 1e-9);
+assert(exist(res_lb.paths.wav_rx, 'file') == 2);
+
+R_lb = jsondecode(fileread(res_lb.paths.report_json));
+assert(strcmp(R_lb.status, 'ACCEPT'));
+assert(R_lb.sync.found == true);
+
+% 11b. Dosya loopback: ayni RX WAV'i dosyadan tekrar gecir
+res_lbf = loopback_test('mode', 'file', 'input', res_lb.paths.wav_rx, ...
+                        'profile', 'audible', ...
+                        'out', fullfile(tmpdir, 'loopback_file.json'), ...
+                        'quiet', true);
+assert(strcmp(res_lbf.status, 'ACCEPT'));
+assert(res_lbf.integrity_ok);
+
+% 11c. Oda gurultusu kalibrasyonu: oneriler mevcut esikten dusuk olamaz
+cal_n = calibrate_noise('profile', 'audible', 'duration', 2.0, ...
+                        'seed', 321, ...
+                        'out', fullfile(tmpdir, 'noise_profile.json'), ...
+                        'quiet', true);
+assert(isfinite(cal_n.noise.rms) && cal_n.noise.rms > 0);
+assert(all(isfinite(cal_n.spectrum.tone_snr_db)));
+assert(cal_n.recommended.min_prominence_db >= cal_n.current.min_prominence_db);
+assert(cal_n.recommended.min_peak_fraction >= cal_n.current.min_peak_fraction);
+assert(cal_n.recommended.min_peak_fraction <= 0.95);
+assert(numel(cal_n.evaluation.snr_db) == 6);
+assert(any(cal_n.evaluation.accepted));
+C_n = jsondecode(fileread(cal_n.paths.json));
+assert(abs(C_n.noise.rms - cal_n.noise.rms) < 1e-9);
+
+% 11d. Monte Carlo kanal gecisi: bozulmalar tespiti korumali
+r_mc_ch = monte_carlo_ids(cfg, [8 0], 2, 3, true);
+assert(r_mc_ch.channel_enabled);
+assert(isequal(size(r_mc_ch.p_accept), [1, 2]));
+assert(all(isfinite(r_mc_ch.p_accept)));
+assert(r_mc_ch.p_detect(1) >= 0.5);
+assert(r_mc_ch.channel_limits.freq_offset_hz == ...
+       cfg.analysis.channel.freq_offset_hz);
+
+% ---------------------------------------------------------------------
 % Temizlik ve ozet
 % ---------------------------------------------------------------------
 rmdir(tmpdir, 's');
@@ -440,3 +496,7 @@ printf(' frame=%s (payload=%s, integ=%d) | tampered=%s | format=%s\n', ...
 printf(' sync: capture=%d/%d | lock_found=%d | preamble=%s\n', ...
        n_capture, numel(delay_grid), rpt_f.sync.found, ...
        cfg_f.frames.preamble_pattern);
+printf(' loopback: sim=%s file=%s | calib_prom=%.1f | mc_channel=%s\n', ...
+       res_lb.status, res_lbf.status, ...
+       cal_n.recommended.min_prominence_db, ...
+       mat2str(r_mc_ch.p_accept, 2));

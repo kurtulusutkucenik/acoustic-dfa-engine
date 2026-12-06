@@ -37,7 +37,7 @@ function cfg = config(profile, sequence, mode)
   % 1. Temel proje ve ornekleme bilgileri
   % ---------------------------------------------------------------------
   cfg.project = 'acoustic-dfa-engine';
-  cfg.version = '1.3.0';
+  cfg.version = '1.4.0';
   cfg.fs      = 44100;          % Ornekleme frekansi [Hz]
 
   % Analiz penceresi: fs / 30 = 1470 ornek -> 30 Hz FFT bin araligi.
@@ -207,6 +207,21 @@ function cfg = config(profile, sequence, mode)
   cfg.analysis.json_path     = fullfile(cfg.analysis.output_dir, 'detection_analysis.json');
   cfg.analysis.png_path      = fullfile(cfg.analysis.output_dir, 'detection_analysis.png');
 
+  % Faz 3: kanal bozulmalarini (frekans kaymasi + yanki + jitter) Monte Carlo
+  % dongusune dahil et. Ilk (AWGN) gecis her zaman calisir; ikinci gecis
+  % cfg.analysis.channel_enabled=true ise daha kucuk deneme sayisiyla eklenir.
+  cfg.analysis.channel_enabled       = true;
+  cfg.analysis.channel_signal_trials = 8;    % kanal dongusu sinyal denemesi
+  cfg.analysis.channel_noise_trials  = 24;   % kanal dongusu gurultu denemesi
+  cfg.analysis.channel.freq_offset_hz = 15;  % +/- maksimum frekans kaymasi
+  cfg.analysis.channel.clock_ppm      = 120; % +/- maksimum saat hatasi [ppm]
+  cfg.analysis.channel.delay_ms       = 18;  % taban yayilim gecikmesi
+  cfg.analysis.channel.jitter_ms      = 5;   % rastgele ek gecikme [ms]
+  cfg.analysis.channel.echo_delay_ms  = 12;  % cok yollu yanki gecikmesi
+  cfg.analysis.channel.echo_gain      = 0.28;% yanki kazanci (0..1)
+  cfg.analysis.channel_csv_path       = fullfile(cfg.analysis.output_dir, ...
+                                      'detection_analysis_channel.csv');
+
   % ---------------------------------------------------------------------
   % 9. Cikti dosyalari ve gorsellestirme
   % ---------------------------------------------------------------------
@@ -370,5 +385,36 @@ function cfg = config(profile, sequence, mode)
   else
     cfg.dfa.mode = 'command';
   end
+
+  % ---------------------------------------------------------------------
+  % 12. Faz 3: Gercek akustik loopback / oda gurultusu kalibrasyonu
+  % ---------------------------------------------------------------------
+  % tools/loopback_test.m ve tools/calibrate_noise.m tarafindan kullanilir.
+  % 'sim' modu deterministik (CI dostu); 'live' modu mikrofon/hoparlor
+  % gerektirir ve basarisiz olursa sim'e duser.
+  cfg.loopback.mode         = 'sim';   % 'sim' | 'file' | 'live'
+  cfg.loopback.duration_sec = 4.0;     % canli kayit suresi [s]
+  cfg.loopback.lead_min_sec = 0.0;     % sim: rastgele on gecikme alt siniri
+  cfg.loopback.lead_max_sec = 2.0;     % sim: rastgele on gecikme ust siniri
+  cfg.loopback.snr_db        = 8;      % sim: AWGN SNR
+  cfg.loopback.live_snr_db   = 40;     % live: hoparlore verilen TX SNR'i
+  cfg.loopback.channel_enabled = true; % sim: kanal bozulmalarini uygula
+  cfg.loopback.seed         = 7331;    % sim: deterministik gecikme/tohum
+  cfg.loopback.play_lead_sec = 0.5;    % live: kayit basladiktan sonra TX [s]
+  cfg.loopback.output_dir   = fullfile(root, 'out', 'loopback');
+  cfg.loopback.wav_tx       = fullfile(cfg.loopback.output_dir, ...
+                                       'loopback_tx.wav');
+  cfg.loopback.wav_rx       = fullfile(cfg.loopback.output_dir, ...
+                                       'loopback_rx.wav');
+  cfg.loopback.wav_live     = fullfile(cfg.loopback.output_dir, ...
+                                       'loopback_live.wav');
+  cfg.loopback.report_json  = fullfile(cfg.loopback.output_dir, ...
+                                       'loopback_report.json');
+  cfg.loopback.engine_json  = fullfile(cfg.loopback.output_dir, ...
+                                       'dfa_report_loopback.json');
+  cfg.loopback.noise_json   = fullfile(cfg.loopback.output_dir, ...
+                                       'noise_profile.json');
+  cfg.loopback.calib_overrides = fullfile(cfg.loopback.output_dir, ...
+                                       'calibration_overrides.m');
 end
 

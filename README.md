@@ -47,6 +47,15 @@ projesi.
   gecikme ve jitter ile gercekci bozulma testi.
 - **Monte Carlo analizi:** SNR'a bagli tespit/kabul olasiliklari ve
   yalnizca gurultu denemelerinde yanlis alarm oranlari; CSV/JSON/PNG.
+  Faz 3'te ayni izgara ikinci kez frekans kaymasi + saat hatasi + yanki +
+  jitter uygulanarak kosulur (`p_accept` AWGN ve kanal icin ayri raporlanir).
+- **Akustik loopback (Faz 3):** `tools/loopback_test.m`; sentetik (`sim`),
+  kaydedilmis WAV (`file`) veya gercek hoparlor-mikrofon dongusunu (`live`)
+  ayni `dsp_frontend -> dfa_engine` hattina verir ve JSON telemetri uretir.
+- **Oda gurultusu kalibrasyonu (Faz 3):** `tools/calibrate_noise.m`; WAV
+  veya mikrofon kaydindan gurultu tabanini, ton/floor oranini ve saf
+  gurultudeki `prominence`/`peak_fraction` p99 degerlerini olcup
+  `min_prominence_db`, `min_peak_fraction` ve `floor_margin_db` onerir.
 - **Uctan uca simulasyon:** Gecerli mesaj, yetkisiz mesaj, yalnizca gurultu,
   SNR supurme ve bozuk kanal senaryolarini calistirir; spektrogram + DFA
   durum izi PNG uretir.
@@ -61,10 +70,13 @@ acoustic-dfa-engine/
 |-- dsp_frontend.m        # Cerceveleme + Hamming + Goertzel/FFT demodulator
 |-- dfa_engine.m          # DFA gecisleri, debounce, CRC-8, IDS, JSON raporu
 |-- main_sim.m            # Uctan uca demo ve gorsellestirme
-|-- Makefile              # test/run/ultra/analysis/verify/clean
+|-- Makefile              # test/run/ultra/analysis/loopback/calib/verify/clean
 |-- LICENSE               # MIT lisansi
 |-- analysis/
 |   `-- run_analysis.m    # Monte Carlo tespit/yanlis alarm analizi
+|-- tools/
+|   |-- loopback_test.m   # Faz 3: sim/file/live akustik loopback hatti
+|   `-- calibrate_noise.m # Faz 3: oda gurultusu profili + esik onerisi
 |-- lib/
 |   |-- goertzel_power.m  # Goertzel bankasi (IIR filter ile vektorize)
 |   |-- frame_signal.m    # Ortusen cerceveleme
@@ -128,6 +140,33 @@ Monte Carlo tespit/yanlis alarm analizi:
 octave --no-gui --eval "run('analysis/run_analysis.m')"
 # veya
 make analysis
+```
+
+Faz 3 akustik loopback (simulasyon; donanim gerekmez):
+
+```bash
+make loopback
+# esdeger:
+octave --no-gui --eval "addpath('tools'); loopback_test('mode','sim')"
+```
+
+Gercek hoparlor-mikrofon dongusu (mikrofon + hoparlor gerekir):
+
+```bash
+make loopback-live
+# veya daha uzun kayit / ultrasonik profil:
+DFA_PROFILE=ultrasonic octave --no-gui \
+  --eval "addpath('tools'); loopback_test('mode','live','duration',6)"
+```
+
+Oda gurultusu kalibrasyonu:
+
+```bash
+make calib          # sentetik gurultu (CI dostu)
+make calib-live     # mikrofonla 4 s gurultu kaydi + kalibrasyon
+# kayitli bir WAV'dan:
+octave --no-gui \
+  --eval "addpath('tools'); calibrate_noise('input','out/audible/ambient_noise.wav')"
 ```
 
 Tum dogrulama (testler + iki profil):
@@ -314,8 +353,18 @@ out/audible/                  out/ultrasonic/
 
 out/analysis/
 |-- detection_analysis.csv
+|-- detection_analysis_channel.csv   (Faz 3: kanal bozulmali gecis)
 |-- detection_analysis.json
 `-- detection_analysis.png
+
+out/loopback/                 (Faz 3)
+|-- loopback_report.json      # ozet telemetri (mod, sync, status, payload)
+|-- dfa_report_loopback.json  # dfa_engine raporu
+|-- noise_profile.json        # calibrate_noise olcum + oneri + SNR taramasi
+|-- calibration_overrides.m   # yalnizca write_config=true ise
+|-- loopback_tx.wav
+|-- loopback_rx.wav
+`-- loopback_live.wav         # yalnizca live modda
 ```
 
 `out/` altindaki ikili dosyalar `.gitignore` ile haric tutulur; her calistirmada
@@ -326,7 +375,7 @@ Tipik bir kabul raporu (JSON'dan kisaltilmis):
 ```json
 {
   "protocol": "ACOUSTIC-DFA/1.1",
-  "engine_version": "1.3.0",
+  "engine_version": "1.4.0",
   "status": "ACCEPT",
   "accepted": true,
   "final_state": "q_accept",
@@ -429,6 +478,15 @@ Tum ayarlar `config.m` icinde tek yerde toplanmistir. Sik degistirilenler:
 | `cfg.analysis.signal_trials` | 16 | SNR basina sinyal denemesi |
 | `cfg.analysis.noise_trials` | 48 | Yanlis alarm denemesi |
 | `cfg.analysis.snr_sweep` | `[12 ... -20]` | Monte Carlo SNR tablosu |
+| `cfg.analysis.channel_enabled` | `true` | Faz 3 kanal gecisini de kos |
+| `cfg.analysis.channel_signal_trials` | 8 | Kanal gecisi sinyal denemesi |
+| `cfg.analysis.channel_noise_trials` | 24 | Kanal gecisi gurultu denemesi |
+| `cfg.loopback.mode` | `sim` | Varsayilan loopback modu |
+| `cfg.loopback.duration_sec` | 4.0 | Live kayit / sentetik gurultu suresi |
+| `cfg.loopback.lead_max_sec` | 2.0 | Sim rastgele on gecikme ust siniri |
+| `cfg.loopback.snr_db` | 8 | Sim AWGN SNR |
+| `cfg.loopback.live_snr_db` | 40 | Live hoparlor TX SNR'i |
+| `cfg.loopback.channel_enabled` | `true` | Sim modda kanal bozulmalari |
 | `cfg.ids.min_tonal_frames` | 8 | IDS minimum tonlu cerceve |
 | `cfg.demo.snr_sweep` | `[12 8 4 0 -4 -8]` | Demo SNR tablosu |
 | `cfg.frames.enabled` | `false` | Faz 1 payload cerceve modu (`config(...,'frame')`) |
@@ -559,6 +617,67 @@ cfg.frames.sync.require = true;
 `make run` cikti dizininde ek olarak `tx_frame_sync.wav`,
 `dfa_report_frame_sync.json` ve `frame_sync_report.png` uretilir.
 
+### Faz 3: gercek akustik loopback ve kalibrasyon
+
+Faz 3, ayni alici hattini simulasyon disi kaynaklara baglar. Iki arac vardir:
+
+| Arac | Amac | Girdi |
+|---|---|---|
+| `tools/loopback_test.m` | Paket yakalama + DFA dogrulama | sentetik, WAV veya canli kayit |
+| `tools/calibrate_noise.m` | Oda gurultusune gore esik onerisi | sentetik, WAV veya canli kayit |
+
+`loopback_test` modlari:
+
+- `sim`: `tx_modulator` ile paket uretir, 0-2 s rastgele on gecikme ve
+  (varsayilan) `cfg.demo.channel` bozulmalarini uygular. CI dostudur.
+- `file`: verilen WAV'i okur; `fs` farkliysa `cfg.fs`'e yeniden ornekler.
+- `live`: `audiorecorder` ile kayit baslatir, TX'i hoparlorden calar ve
+  kaydi aliciya verir. Ses aygiti yoksa uyari verip `sim`'e duser
+  (`'fallback', false` ile bu davranis kapatilabilir).
+- `auto`: `input` varsa `file`, `DFA_LOOPBACK_LIVE=1` ise `live`, yoksa `sim`.
+
+```octave
+addpath('tools');
+
+% Sim: 0.8 s on gecikme + kanal bozulmalari
+res = loopback_test('mode', 'sim', 'lead', 0.8, 'channel', true);
+assert(strcmp(res.status, 'ACCEPT'));
+
+% Kaydedilmis bir WAV (ornek: main_sim ciktisi)
+res = loopback_test('mode', 'file', 'input', 'out/audible/tx_frame_sync.wav');
+assert(strcmp(res.status, 'ACCEPT'));
+
+% Canli dongu (mikrofon + hoparlor)
+res = loopback_test('mode', 'live', 'duration', 5, 'play', true);
+```
+
+Her kosu `out/loopback/loopback_report.json` icine su alanlari yazar:
+`mode`, `status`, `accepted`, `integrity_ok`, `payload_hex`, `sync`
+(`found`, `start_aligned`, `lock_time`), `detection`, `lead_sec`, `channel`
+ve `paths`. Konsolda insan-okur ozet basilir; `'quiet', true` ile yalnizca
+tek satir ozet alinir.
+
+`calibrate_noise`, saf gurultu uzerinde `dsp_frontend` calistirarak
+`prominence_db`, `peak_fraction` ve `tonal_snr_db` dagilimlarinin p99
+degerlerini olcer; mevcut esiklerin altina inmeyen muhafazakar oneriler
+uretir. Ardindan yakalanan gurultuyu temiz TX'e olcekleyip
+`[8 4 0 -4 -8 -12]` dB SNR'larda hatti kosar:
+
+```octave
+cal = calibrate_noise('record', true, 'duration', 5);
+disp(cal.recommended);            % min_prominence_db, min_peak_fraction, ...
+cal = calibrate_noise('input', 'out/audible/ambient_noise.wav', ...
+                      'write_config', true);   % calibration_overrides.m
+```
+
+Onerileri uygulamak icin `out/loopback/calibration_overrides.m` icindeki
+`cfg.rx.*` atamalarini `config(...)` cagrisindan sonra calistirin. Bu dosya
+`config.m`'yi otomatik degistirmez; boylece regresyon testleri etkilenmez.
+
+> **Donanim notu:** `live` ve `calib-live` gercek mikrofon/hoparlor ve
+> calisan bir ses sunucusu (PulseAudio/ALSA) gerektirir. Basliksiz CI
+> ortamlarinda bu hedefler yerine `make loopback` / `make calib` kullanin.
+
 Yeni bir sembol/frekans eklemek icin `cfg.symbols` ile `cfg.freqs`
 uzunluklarini birlikte guncelleyin ve `cfg.band` degerini yeni tonlari
 kapsayacak sekilde genisletin. `config()` DFA durumlarini ve gecis tablosunu
@@ -581,6 +700,7 @@ ALL TESTS PASSED
  channel=ACCEPT | custom=ACCEPT | mc_detect=1.00/1.00 | crc8=244
  frame=ACCEPT (payload=DEADBEEF, integ=1) | tampered=REJECT | format=REJECT
  sync: capture=6/6 | lock_found=1 | preamble=PQP
+ loopback: sim=ACCEPT file=ACCEPT | calib_prom=11.0 | mc_channel=[1 1]
 ```
 
 Testler; konfigurasyon/DFA tablosunu, cerceveleme ve Goertzel fonksiyonlarini,
@@ -590,20 +710,30 @@ siniflandirmasini, kanal bozulmalarini, ozel `SAE` protokolunu, Faz 1 payload
 cercevesini (kodlama, uctan uca CRC-8 dogrulamasi, tekrarli nibble'lar, sembol
 bozulmasi -> `integrity_error`, format hatasi), Faz 2 preamble
 senkronizasyonunu (0-2 s rastgele on gecikmede `6/6` paket yakalama, yanlis
-senkron yok, zorunlu preamble reddi) ve Monte Carlo fonksiyonunu kapsar.
+senkron yok, zorunlu preamble reddi), Faz 3 loopback hattini (sim + dosya
+modunda ACCEPT, JSON telemetri, kalibrasyon onerileri, kanal gecisli Monte
+Carlo) ve Monte Carlo fonksiyonunu kapsar.
 
 ## Monte Carlo analizi
 
 `analysis/run_analysis.m`, her SNR icin `cfg.analysis.signal_trials` adet
 gecerli iletim ve `cfg.analysis.noise_trials` adet yalnizca-gurultu denemesi
-calistirir. Ayni tohum tabani kullanildigi icin tekrarlanabilir.
+calistirir. Ayni tohum tabani kullanildigi icin tekrarlanabilir. Faz 3'te
+`cfg.analysis.channel_enabled=true` ise ayni SNR izgarasi ikinci kez
+`channel_sim.m` bozulmalari (frekans kaymasi + saat hatasi + yanki + jitter)
+uygulanarak daha kucuk deneme sayisiyla kosulur; boylece kanal altinda
+kabul oraninin ne kadar dustugu olculur.
 
 Ciktilar:
 
 - `out/analysis/detection_analysis.csv` — SNR, `P(detect)`, `P(accept)`,
   IDS/DFA yanlis alarm oranlari, ortalama tonlu cerceve.
-- `out/analysis/detection_analysis.json` — ayni sonuclarin makine okunur hali.
-- `out/analysis/detection_analysis.png` — olasilik-SNR grafigi.
+- `out/analysis/detection_analysis_channel.csv` — kanal gecisinin
+  `P(accept_channel)` degerleri.
+- `out/analysis/detection_analysis.json` — makine okunur hal; kanal gecisi
+  `channel_pass` anahtari altinda yer alir.
+- `out/analysis/detection_analysis.png` — olasilik-SNR grafigi (AWGN ve
+  kanal kabul egrileri birlikte).
 
 Not: Bu, esik supurmeli bir ROC degil; sabit esik altinda tespit/kabul
 olasiliklari ve yanlis alarm oranlaridir.

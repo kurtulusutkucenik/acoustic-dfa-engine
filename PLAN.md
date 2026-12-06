@@ -5,10 +5,14 @@
 > not edilir.
 >
 > **Mevcut durum (2026-12-07):** v0.1 baseline (`cf33c4c`) + Faz 1 payload
-> çerçevesi + Faz 2 preamble senkronizasyonu tamamlandı. `make verify` →
+> çerçevesi + Faz 2 preamble senkronizasyonu + Faz 3 akustik loopback ve
+> oda gürültüsü kalibrasyonu tamamlandı. `make verify` →
 > `ALL TESTS PASSED`; duyulabilir ve ultrasonik profiller `ACCEPT`; çerçeve
 > modu payload + CRC-8 bütünlük doğrulaması ile çalışıyor ve 0–2 s rastgele
 > başlangıç gecikmesinden sonra paketi otomatik yakalıyor.
+> `tools/loopback_test.m` sim/file/live modlarında aynı alıcı hattını
+> çalıştırıyor; `tools/calibrate_noise.m` oda gürültüsüne göre eşik öneriyor;
+> Monte Carlo analizi kanal bozulmalarını da kapsıyor.
 
 ## Mimari Kurallar (Ajan Kısıtları)
 - **Ortam:** Yalnızca GNU Octave (9.4+) + `octave-signal` paketi. Kapalı kaynak MATLAB toolbox yasak.
@@ -43,11 +47,14 @@
 - [x] `tests/run_tests.m`: 0–2 s rastgele başlangıç gecikmeli sinyallerde `6/6` (`%100`) paket yakalama, yanlış senkron olmaması ve zorunlu preamble reddi testleri eklendi.
 - [x] Doğrulama: `make verify` + `tests/run_tests.m` yeşil; `lock_found=1`, `capture=6/6`, −12 dB'e kadar bütünlük korunuyor.
 
-## Faz 3: Gerçek Akustik Loopback & Donanım Doğrulaması
+## Faz 3: Gerçek Akustik Loopback & Donanım Doğrulaması (Tamamlandı — 2026-12-07)
 **Hedef:** Simülasyondan çıkıp fiziksel hoparlör-mikrofon döngüsünde (air-gap) test yapmak.
-- [ ] `tools/loopback_test.m`: Mikrofondan gerçek zamanlı veya kısa tamponlu (chunked) kayıt alıp `dsp_frontend` -> `dfa_engine` hattına besleyen CLI aracı yaz.
-- [ ] Gerçek oda gürültüsü profilini kaydedip `channel_sim.m` eşiklerini kalibre et.
-- [ ] `analysis/run_analysis.m`: Kanal bozulmalarını (frekans kayması + yankı) Monte Carlo döngüsüne dahil et.
+- [x] `tools/loopback_test.m`: `sim` (sentetik + rastgele ön gecikme + kanal), `file` (WAV, fs yeniden örnekleme) ve `live` (`audiorecorder` + hoparlör) modlarını tek CLI aracında birleştirdi; `dsp_frontend -> dfa_engine` hattını çalıştırıp `out/loopback/loopback_report.json` telemetrisi üretiyor. Ses aygıtı yoksa uyarı verip `sim`'e düşüyor.
+- [x] `tools/calibrate_noise.m`: Oda gürültüsünü WAV/mikrofon/sentetik kaynaktan okuyup RMS, crest, bant tabanı, ton/floor oranı ve saf gürültüdeki `prominence`/`peak_fraction` p99 değerlerini ölçüyor; `min_prominence_db`, `min_peak_fraction`, `floor_margin_db` önerileri ve `[8..-12] dB` SNR taraması üretiyor.
+- [x] `analysis/run_analysis.m`: Kanonik AWGN geçişine ek olarak frekans kayması + saat hatası + yankı + jitter içeren ikinci Monte Carlo geçişi eklendi; `detection_analysis_channel.csv`, JSON `channel_pass` ve karşılaştırmalı PNG eğrisi üretiliyor.
+- [x] `config.m`: `cfg.loopback.*` ve `cfg.analysis.channel*` parametreleri eklendi; sürüm `1.4.0`.
+- [x] `tests/run_tests.m`: Sim ve dosya loopback'te `ACCEPT` + sync + JSON, kalibrasyon önerilerinin mevcut eşiklerin altına düşmemesi ve kanal geçişli Monte Carlo testleri eklendi.
+- [x] Doğrulama: `make test` / `make verify` yeşil; `loopback sim=ACCEPT`, `file=ACCEPT`; kalibrasyon önerileri üretiliyor; `mc_channel=[1 1]`. Gerçek hava boşluğu ölçümü donanım bulunan ortamda `make loopback-live` / `make calib-live` ile manuel çalıştırılır.
 
 ## Faz 4: Diğer Projelerle Köprü (JSON / CLI Entegrasyonu)
 **Hedef:** Motoru otonom ajan veya güvenlik izleme altyapılarına bağlanabilir hale getirmek.
@@ -61,5 +68,5 @@
 | 2026-12-07 | v0.1 | Tamamlandı | Baseline commit `cf33c4c`; CI ve regresyon testleri yeşil. |
 | 2026-12-07 | Faz 1 | Tamamlandı | 16-ary payload çerçevesi + gömülü CRC-8; `make verify` yeşil, −12 dB'e kadar `integrity_ok`. |
 | 2026-12-07 | Faz 2 | Tamamlandı | `PQP` preamble + kayan pencere senkronizasyonu; `capture=6/6`, `make verify` yeşil. |
-| — | Faz 3 | Sıradaki | Donanım/loopback gereksinimi var; gerçek akustik döngü. |
-| — | Faz 4 | Bekliyor | JSON telemetri arayüzü. |
+| 2026-12-07 | Faz 3 | Tamamlandı | Sim/file loopback + oda gürültüsü kalibrasyonu + kanal geçişli Monte Carlo; canlı donanım `make loopback-live` ile manuel. |
+| — | Faz 4 | Sıradaki | JSON telemetri arayüzü (`cli_listen.m`). |
