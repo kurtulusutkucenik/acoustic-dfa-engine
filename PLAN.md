@@ -65,7 +65,7 @@
 - [x] `cli_listen` seçenekleri: `mode`, `input`, `profile`, `duration`, `json_out`, `wav_out`, `report_out`, `fail_on_error`; aynı anda tek satır stdout + isteğe bağlı tam `dfa_engine` raporu.
 - [x] `config.m`: sürüm `1.5.0`; `Makefile`: `listen` (`FILE=...`) ve `listen-live` (`DURATION=...`) hedefleri.
 - [x] `tests/run_tests.m`: ACCEPT WAV'ında tek satır JSON + schema + payload + sync, yalnızca gürültüde `IDLE`, geçersiz yolda `ok=false` hata JSON'u ve `json_out` dosya eşliği testleri eklendi.
-- [x] Doğrulama: `make test` / `make verify` yeşil; `cli: file=ACCEPT noise=IDLE error=1 | oneline=1`; çıktı stdout'u tam olarak bir satır. Canlı mikrofon `make listen-live` ile donanım bulunan ortamda manuel çalıştırılır.
+- [x] Doğrulama: `make test` / `make verify` yeşil; `cli: file=ACCEPT noise=IDLE error=1 | oneline=1`; çıktı stdout'u tam olarak bir satır. CI run `47711928498` başarılı. Canlı mikrofon `make listen-live` ile donanım bulunan ortamda manuel çalıştırılır.
 
 ---
 
@@ -76,4 +76,4 @@
 | 2026-12-07 | Faz 1 | Tamamlandı | 16-ary payload çerçevesi + gömülü CRC-8; `make verify` yeşil, −12 dB'e kadar `integrity_ok`. |
 | 2026-12-07 | Faz 2 | Tamamlandı | `PQP` preamble + kayan pencere senkronizasyonu; `capture=6/6`, `make verify` yeşil. |
 | 2026-12-07 | Faz 3 | Tamamlandı | Sim/file loopback + oda gürültüsü kalibrasyonu + kanal geçişli Monte Carlo; `make verify` yeşil, CI `47710593702` başarılı; canlı donanım `make loopback-live` ile manuel. |
-| 2026-12-07 | Faz 4 | Tamamlandı | `cli_listen` tek satır JSON telemetrisi (file/live/auto, hata sözleşmesi, isteğe bağlı dosya çıktıları); `make verify` yeşil; sürüm `1.5.0`; canlı mikrofon `make listen-live` ile manuel. |
+| 2026-12-07 | Faz 4 | Tamamlandı | `cli_listen` tek satır JSON telemetrisi (file/live/auto, hata sözleşmesi, isteğe bağlı dosya çıktıları); `make verify` yeşil, CI `47711928498` başarılı; sürüm `1.5.0`; canlı mikrofon `make listen-live` ile manuel. |
