@@ -360,6 +360,25 @@ assert(strcmp(rpt_fc.status, 'ACCEPT'));
 assert(rpt_fc.integrity_ok);
 assert(strcmp(rpt_fc.payload_hex, 'DEADBEEF'));
 
+% 9i. Akustik guard dolmasi: ardisik ayni nibble tek uzun burst olsa da ayrilir
+% Gercek hoparlor-mikrofon kaydinda oda yankisi sembol arasi sessizligi
+% doldurur; iki ayni sembol (DEADBEEF icindeki 'EE') tek kosuya birlesir.
+% burst_segment cfg.tx periyoduna gore uzun kosuyu yeniden bolmelidir.
+p_ee = uint8([0xDE 0xAD 0xBE 0xEF]);
+fr_ee = frame_encode(p_ee, cfg_f);
+merged = '';
+for k = 1:numel(fr_ee.tx_symbol_string)
+  % Her sembol 15 cerceve; guard yok. Ardisik ayni semboller (EE) boylece
+  % 30 cercevelik tek bir kosuya birlesir.
+  merged = [merged, repmat(fr_ee.tx_symbol_string(k), 1, 15)]; %#ok<AGROW>
+end
+[bursts_m, ~, ~] = burst_segment(merged, cfg_f.idle_symbol, cfg_f);
+assert(strcmp(bursts_m, fr_ee.tx_symbol_string));
+[rpt_m, ~] = dfa_engine(merged, cfg_f, []);
+assert(strcmp(rpt_m.status, 'ACCEPT'));
+assert(rpt_m.integrity_ok);
+assert(strcmp(rpt_m.payload_hex, 'DEADBEEF'));
+
 % ---------------------------------------------------------------------
 % 10. Faz 2: preamble senkronizasyonu + rastgele baslangic gecikmesi
 % ---------------------------------------------------------------------

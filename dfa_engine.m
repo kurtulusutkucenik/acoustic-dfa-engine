@@ -318,7 +318,7 @@ function [report, trace] = frame_eval(symbols, cfg, info)
     bstart    = sync_info.bstart;
     bend      = sync_info.bend;
   else
-    [bursts, bstart, bend] = burst_segment(symbols, idle);
+    [bursts, bstart, bend] = burst_segment(symbols, idle, cfg);
   end
 
   % Raporlama icin preamble dizisi (cfg'de tanimliysa; yoksa bos).

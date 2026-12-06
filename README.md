@@ -594,6 +594,13 @@ assert(strcmp(rpt.status, 'REJECT'));
 assert(strcmp(rpt.ids.threat_level, 'tampered'));   % integrity_error
 ```
 
+Gercek akustik kayitta oda yankisi 80 ms guard'i doldurabilir; bu durumda
+ardisik ayni nibble'lar (ornek `DEADBEEF` icindeki `EE`) tek uzun burst olarak
+gorunur. `lib/burst_segment.m`, `cfg.tx.symbol_dur + cfg.tx.guard_dur`
+periyodundan belirgin uzun kosulari zamanlamaya gore birden fazla burst'e
+boler. Boylece protokol degismeden tekrarli semboller korunur; bu davranis
+`tests/run_tests.m` icinde ayrica regresyon olarak dogrulanir.
+
 `make run` / `make ultra` cikti dizininde `tx_frame.wav`,
 `dfa_report_frame.json`, `dfa_report_frame_tamper.json` ve
 `frame_report.png` artefaktlarini uretir.
@@ -701,6 +708,11 @@ Onerileri uygulamak icin `out/loopback/calibration_overrides.m` icindeki
 > **Donanim notu:** `live` ve `calib-live` gercek mikrofon/hoparlor ve
 > calisan bir ses sunucusu (PulseAudio/ALSA) gerektirir. Basliksiz CI
 > ortamlarinda bu hedefler yerine `make loopback` / `make calib` kullanin.
+> Gercek dogrulama (2026-12-07): Smartlink GK60 Pro USB mikrofon + PCH analog
+> hoparlor, source %150 / sink %100 ile
+> `loopback_test('mode','live','duration',6,'fallback',false)` →
+> `ACCEPT`, payload `DEADBEEF`, CRC-8 OK; `cli_listen` canli kayit da ayni
+> kosulda tek satir JSON ile `ACCEPT` verdi.
 
 ### Faz 4: headless CLI ve JSON telemetrisi
 
@@ -797,7 +809,8 @@ WAV round-trip'ini, JSON parse'ini, yetkisiz mesaj reddini, gurultude yanlis
 pozitif olmadigini, FFT modunu, ultrasonik profili, CRC-8 degerini, IDS tehdit
 siniflandirmasini, kanal bozulmalarini, ozel `SAE` protokolunu, Faz 1 payload
 cercevesini (kodlama, uctan uca CRC-8 dogrulamasi, tekrarli nibble'lar, sembol
-bozulmasi -> `integrity_error`, format hatasi), Faz 2 preamble
+bozulmasi -> `integrity_error`, format hatasi, akustik guard dolmasinda
+birlesen tekrarli nibble regresyonu), Faz 2 preamble
 senkronizasyonunu (0-2 s rastgele on gecikmede `6/6` paket yakalama, yanlis
 senkron yok, zorunlu preamble reddi), Faz 3 loopback hattini (sim + dosya
 modunda ACCEPT, JSON telemetri, kalibrasyon onerileri, kanal gecisli Monte

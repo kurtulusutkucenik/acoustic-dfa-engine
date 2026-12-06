@@ -32,7 +32,7 @@ function sync = detect_preamble(symbols, cfg)
   idle = cfg.idle_symbol;
   fr   = cfg.frames;
 
-  [bursts, bstart, bend] = burst_segment(symbols, idle);
+  [bursts, bstart, bend] = burst_segment(symbols, idle, cfg);
 
   pattern   = upper(char(fr.preamble_pattern));
   start_sym = upper(char(fr.start_symbol));
