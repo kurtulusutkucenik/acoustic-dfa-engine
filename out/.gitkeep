@@ -1,0 +1,2 @@
+# Bu dosya out/ dizininin git deposunda bulunmasini saglar.
+# Calistirma sonunda olusan WAV/JSON/PNG dosyalari .gitignore ile haric tutulur.

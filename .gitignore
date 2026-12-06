@@ -1,0 +1,9 @@
+# Octave / editor gecici dosyalari
+*.asv
+*.autosave
+octave-workspace
+.DS_Store
+
+# Simulasyon tarafindan uretilen ikili/cikti dosyalari
+out/*
+!out/.gitkeep

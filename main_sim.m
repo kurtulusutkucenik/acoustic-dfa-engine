@@ -1,0 +1,185 @@
+% MAIN_SIM - Uctan uca akustik gizli kanal + DFA simulasyonu.
+%
+%   Calistirma (proje kok dizininde):
+%       octave --no-gui --eval "main_sim"
+%   veya Octave/GUI icinde:
+%       main_sim
+%
+%   Senaryolar:
+%     1) Gecerli SABE mesaji: TX -> WAV -> DSP -> DFA (kabul)
+%     2) Yetkisiz/eksik SAE mesaji: DFA ihlal alarmi (red)
+%     3) Yalnizca ortam gurultusu: IDS yanlis pozitif kontrolu
+%     4) SNR supurme tablosu: dayaniklilik siniri
+%
+%   Ciktilar: out/*.wav, out/*.json, out/simulation_report.png
+
+clear;
+close all;
+clc;
+
+% -----------------------------------------------------------------------
+% 0. Yol kurulumu ve ortam kontrolu
+% -----------------------------------------------------------------------
+project_root = fileparts(mfilename('fullpath'));
+if isempty(project_root)
+  project_root = pwd;
+end
+addpath(project_root);
+addpath(fullfile(project_root, 'lib'));
+
+if exist('OCTAVE_VERSION', 'builtin') == 0
+  error('main_sim:octave', ...
+        'Bu proje GNU Octave icin tasarlanmistir (MATLAB uyumlulugu garanti degil).');
+end
+pkg load signal;
+
+cfg = config(getenv('DFA_PROFILE'));
+if ~exist(cfg.output.dir, 'dir')
+  mkdir(cfg.output.dir);
+end
+
+printf('==============================================================\n');
+printf(' ACOUSTIC DFA ENGINE - GNU Octave simulasyonu\n');
+printf('==============================================================\n');
+printf(' Profile      : %s\n', upper(cfg.profile));
+printf(' fs           : %d Hz\n', cfg.fs);
+printf(' Frame / hop  : %d / %d samples (%.1f / %.1f ms)\n', ...
+       cfg.frame_len, cfg.hop_len, 1000*cfg.frame_len/cfg.fs, ...
+       1000*cfg.hop_len/cfg.fs);
+printf(' Symbol/guard : %.0f / %.0f ms\n', ...
+       1000*cfg.tx.symbol_dur, 1000*cfg.tx.guard_dur);
+printf(' Alphabet     : %s (idle=%s)\n', cfg.symbols, cfg.idle_symbol);
+printf(' Frequencies  : %s Hz\n', mat2str(cfg.freqs));
+printf(' Protocol     : %s (%s)\n', cfg.protocol.sequence, cfg.protocol.description);
+printf(' DFA states   : %d\n', numel(cfg.dfa.state_names));
+
+% -----------------------------------------------------------------------
+% 1. Nominal senaryo: gecerli SABE mesaji
+% -----------------------------------------------------------------------
+printf('\n[1] NOMINAL MESSAGE: %s\n', cfg.protocol.sequence);
+printf('--------------------------------------------------------------\n');
+
+[tx_y, tx_meta] = tx_modulator(cfg.protocol.sequence, cfg, cfg.output.wav_nominal);
+printf(' TX : %d samples (%.3f s), WAV -> %s\n', ...
+       numel(tx_y), tx_meta.duration, cfg.output.wav_nominal);
+
+[rx_symbols, rx_info] = dsp_frontend(cfg.output.wav_nominal, cfg);
+printf(' RX : %d frames, %d tonal, active_ratio=%.3f, channel_present=%d\n', ...
+       rx_info.detection.total_frames, rx_info.detection.active_frames, ...
+       rx_info.detection.active_ratio, rx_info.detection.channel_present);
+printf(' RX symbols (RLE): %s\n', compact_sequence(rx_symbols));
+
+[report, trace, json_txt] = dfa_engine(rx_symbols, cfg, rx_info, ...
+                                       cfg.output.json_nominal);
+printf(' DFA: status=%s | final=%s | accepted=%d | alarms=%d\n', ...
+       report.status, report.final_state, report.accepted, report.alarm_count);
+printf('      observed=%s | reason=%s\n', ...
+       report.observed_sequence, report.decision_reason);
+if report.alarm_count > 0
+  for k = 1:report.alarm_count
+    printf('      alarm[%d]: %s\n', k, report.alarms{k});
+  end
+end
+printf(' JSON -> %s\n', cfg.output.json_nominal);
+disp(json_txt);
+
+if cfg.plot.enabled
+  try
+    png_file = render_report(tx_y, cfg.fs, cfg, rx_info, trace, report, ...
+                             cfg.output.png_report);
+    printf(' PNG  -> %s\n', png_file);
+  catch err
+    warning('main_sim:render', 'Grafik uretilemedi: %s', err.message);
+    close all;
+  end
+end
+
+% -----------------------------------------------------------------------
+% 2. Negatif senaryo: yetkisiz / eksik protokol (SAE)
+% -----------------------------------------------------------------------
+printf('\n[2] UNAUTHORIZED MESSAGE: %s\n', cfg.demo.unauthorized_seq);
+printf('--------------------------------------------------------------\n');
+
+cfg_bad = cfg;
+cfg_bad.tx.seed = cfg.tx.seed + 7;
+[~, bad_meta] = tx_modulator(cfg.demo.unauthorized_seq, cfg_bad, ...
+                             cfg.output.wav_unauthorized);
+[bad_symbols, bad_info] = dsp_frontend(cfg.output.wav_unauthorized, cfg_bad);
+[bad_report, ~, bad_json] = dfa_engine(bad_symbols, cfg_bad, bad_info, ...
+                                       cfg.output.json_unauthorized);
+
+printf(' TX : %s (%d symbols), WAV -> %s\n', ...
+       bad_meta.symbols, numel(bad_meta.symbols), cfg.output.wav_unauthorized);
+printf(' RX : %s\n', compact_sequence(bad_symbols));
+printf(' DFA: status=%s | final=%s | accepted=%d | alarms=%d\n', ...
+       bad_report.status, bad_report.final_state, ...
+       bad_report.accepted, bad_report.alarm_count);
+for k = 1:bad_report.alarm_count
+  printf('      alarm[%d]: %s\n', k, bad_report.alarms{k});
+end
+printf(' JSON -> %s\n', cfg.output.json_unauthorized);
+disp(bad_json);
+
+% -----------------------------------------------------------------------
+% 3. IDS: yalnizca ortam gurultusu (yanlis pozitif kontrolu)
+% -----------------------------------------------------------------------
+printf('\n[3] AMBIENT NOISE / IDS SCAN\n');
+printf('--------------------------------------------------------------\n');
+
+n_noise = round(cfg.demo.noise_duration * cfg.fs);
+randn('seed', cfg.demo.noise_seed);
+noise = cfg.demo.noise_rms * randn(n_noise, 1);
+audiowrite(cfg.output.wav_noise, noise, cfg.fs);
+
+[noise_symbols, noise_info] = dsp_frontend(cfg.output.wav_noise, cfg);
+[noise_report, ~, noise_json] = dfa_engine(noise_symbols, cfg, noise_info, ...
+                                           cfg.output.json_noise);
+
+printf(' WAV : %s (%.1f s, RMS=%.3f)\n', ...
+       cfg.output.wav_noise, cfg.demo.noise_duration, cfg.demo.noise_rms);
+printf(' IDS : tonal_frames=%d/%d (%.2f%%), channel_present=%d\n', ...
+       noise_info.detection.active_frames, noise_info.detection.total_frames, ...
+       100*noise_info.detection.active_ratio, ...
+       noise_info.detection.channel_present);
+printf(' DFA : status=%s | observed="%s" | alarms=%d\n', ...
+       noise_report.status, noise_report.observed_sequence, ...
+       noise_report.alarm_count);
+printf(' JSON -> %s\n', cfg.output.json_noise);
+disp(noise_json);
+
+% -----------------------------------------------------------------------
+% 4. SNR dayaniklilik supurmesi (ayni gurultu tohumu, artan gurultu)
+% -----------------------------------------------------------------------
+printf('\n[4] SNR ROBUSTNESS SWEEP (protocol %s)\n', cfg.protocol.sequence);
+printf('--------------------------------------------------------------\n');
+printf(' SNR[dB] | tonal | observed | status | alarms\n');
+printf(' --------+-------+----------+--------+-------\n');
+
+for snr = cfg.demo.snr_sweep
+  cfg_snr = cfg;
+  cfg_snr.tx.snr_db = snr;
+
+  [y_snr, ~] = tx_modulator(cfg.protocol.sequence, cfg_snr);
+  [sym_snr, info_snr] = dsp_frontend(y_snr, cfg_snr);
+  [rep_snr, ~] = dfa_engine(sym_snr, cfg_snr, info_snr);
+
+  printf(' %7.1f | %5d | %-8s | %-6s | %d\n', ...
+         snr, sum(sym_snr ~= cfg_snr.idle_symbol), ...
+         rep_snr.observed_sequence, rep_snr.status, rep_snr.alarm_count);
+end
+
+% -----------------------------------------------------------------------
+% 5. Uretilen dosyalar
+% -----------------------------------------------------------------------
+printf('\n[5] ARTIFACTS\n');
+printf('--------------------------------------------------------------\n');
+files = dir(fullfile(cfg.output.dir, '*'));
+for k = 1:numel(files)
+  if ~files(k).isdir
+    printf(' %-32s %9.1f KB\n', files(k).name, files(k).bytes/1024);
+  end
+end
+
+printf('\nSimulation completed.\n');
+printf('JSON reports and WAV/PNG artifacts are under: %s\n', cfg.output.dir);
+
