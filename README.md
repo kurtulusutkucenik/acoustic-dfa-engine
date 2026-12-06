@@ -56,6 +56,11 @@ projesi.
   veya mikrofon kaydindan gurultu tabanini, ton/floor oranini ve saf
   gurultudeki `prominence`/`peak_fraction` p99 degerlerini olcup
   `min_prominence_db`, `min_peak_fraction` ve `floor_margin_db` onerir.
+- **Headless CLI (Faz 4):** `tools/cli_listen.m`; WAV veya canli mikrofon
+  kaydini ayni `dsp_frontend -> dfa_engine` hattina verip stdout'a tek satir
+  `acoustic-dfa.telemetry/1.0` JSON telemetrisi basar. Hata durumunda da
+  gecerli JSON (`ok=false`) uretir; `json_out`, `wav_out` ve `report_out`
+  ile dosya ciktilari istege baglidir.
 - **Uctan uca simulasyon:** Gecerli mesaj, yetkisiz mesaj, yalnizca gurultu,
   SNR supurme ve bozuk kanal senaryolarini calistirir; spektrogram + DFA
   durum izi PNG uretir.
@@ -70,13 +75,14 @@ acoustic-dfa-engine/
 |-- dsp_frontend.m        # Cerceveleme + Hamming + Goertzel/FFT demodulator
 |-- dfa_engine.m          # DFA gecisleri, debounce, CRC-8, IDS, JSON raporu
 |-- main_sim.m            # Uctan uca demo ve gorsellestirme
-|-- Makefile              # test/run/ultra/analysis/loopback/calib/verify/clean
+|-- Makefile              # test/run/ultra/analysis/loopback/calib/listen/verify/clean
 |-- LICENSE               # MIT lisansi
 |-- analysis/
 |   `-- run_analysis.m    # Monte Carlo tespit/yanlis alarm analizi
 |-- tools/
 |   |-- loopback_test.m   # Faz 3: sim/file/live akustik loopback hatti
-|   `-- calibrate_noise.m # Faz 3: oda gurultusu profili + esik onerisi
+|   |-- calibrate_noise.m # Faz 3: oda gurultusu profili + esik onerisi
+|   `-- cli_listen.m      # Faz 4: tek satir JSON headless telemetri
 |-- lib/
 |   |-- goertzel_power.m  # Goertzel bankasi (IIR filter ile vektorize)
 |   |-- frame_signal.m    # Ortusen cerceveleme
@@ -167,6 +173,19 @@ make calib-live     # mikrofonla 4 s gurultu kaydi + kalibrasyon
 # kayitli bir WAV'dan:
 octave --no-gui \
   --eval "addpath('tools'); calibrate_noise('input','out/audible/ambient_noise.wav')"
+```
+
+Faz 4 headless dinleyici (stdout'a yalnizca tek satir JSON):
+
+```bash
+make listen FILE=out/audible/tx_frame_sync.wav
+# esdeger:
+octave --no-gui \
+  --eval "addpath('tools'); cli_listen('input','out/audible/tx_frame_sync.wav');"
+
+# canli mikrofon kaydi (varsayilan 4 s):
+make listen-live
+make listen-live DURATION=6 PROFILE=ultrasonic
 ```
 
 Tum dogrulama (testler + iki profil):
@@ -367,6 +386,11 @@ out/loopback/                 (Faz 3)
 `-- loopback_live.wav         # yalnizca live modda
 ```
 
+`cli_listen` varsayilan olarak dosya uretmez; yalnizca stdout'a JSON basar.
+`'json_out'`, `'wav_out'` (canli kayit) veya `'report_out'` (tam
+`dfa_engine` raporu) verilirse ilgili yollara yazar; `out/cli/` altinda
+tutulmalari onerilir.
+
 `out/` altindaki ikili dosyalar `.gitignore` ile haric tutulur; her calistirmada
 yeniden uretilir. README'deki gorseller `docs/` altinda commit edilmistir.
 
@@ -375,7 +399,7 @@ Tipik bir kabul raporu (JSON'dan kisaltilmis):
 ```json
 {
   "protocol": "ACOUSTIC-DFA/1.1",
-  "engine_version": "1.4.0",
+  "engine_version": "1.5.0",
   "status": "ACCEPT",
   "accepted": true,
   "final_state": "q_accept",
@@ -678,6 +702,70 @@ Onerileri uygulamak icin `out/loopback/calibration_overrides.m` icindeki
 > calisan bir ses sunucusu (PulseAudio/ALSA) gerektirir. Basliksiz CI
 > ortamlarinda bu hedefler yerine `make loopback` / `make calib` kullanin.
 
+### Faz 4: headless CLI ve JSON telemetrisi
+
+`tools/cli_listen.m`, alici hattini otonom ajanlara ve izleme
+altyapilarina baglar. Bir WAV dosyasini veya canli mikrofon kaydini
+`dsp_frontend -> dfa_engine` zincirinden gecirir; stdout'a **yalnizca tek
+satir** JSON basar. Insan-okur ozet, uyari veya `disp` ciktisi yoktur.
+
+| Secenek | Varsayilan | Aciklama |
+|---|---|---|
+| `'mode'` | `auto` | `file`, `live` veya `auto` (input varsa `file`, yoksa `live`) |
+| `'input'` | `''` | WAV yolu (`file` modu) |
+| `'profile'` | `DFA_PROFILE` / `audible` | `audible` veya `ultrasonic` |
+| `'duration'` | `cfg.loopback.duration_sec` | Canli kayit suresi [s] |
+| `'json_out'` | `''` | Ayni JSON satirini dosyaya da yaz |
+| `'wav_out'` | `''` | Canli kaydi WAV olarak sakla |
+| `'report_out'` | `''` | Tam `dfa_engine` raporunu JSON dosyasina yaz |
+| `'fail_on_error'` | `false` | Hata JSON'u basildiktan sonra hatayi yeniden firlat |
+
+```bash
+make listen FILE=out/audible/tx_frame_sync.wav
+DFA_PROFILE=ultrasonic make listen FILE=out/ultrasonic/tx_frame_sync.wav
+make listen-live DURATION=6
+```
+
+Tipik bir basarili telemetri (tek satir; burada okunabilirlik icin
+bicimlendirildi):
+
+```json
+{"schema":"acoustic-dfa.telemetry/1.0","engine_version":"1.5.0",
+ "timestamp":"2026-12-07T01:44:00","ok":true,"mode":"file",
+ "source":"out/audible/tx_frame_sync.wav","profile":"audible",
+ "sample_rate_hz":44100,"input_sample_rate_hz":44100,"resampled":false,
+ "duration_sec":2.8,"status":"ACCEPT","accepted":true,
+ "integrity_ok":true,"crc8_match":true,"payload_hex":"DEADBEEF",
+ "threat_level":"authorized","alarm_count":0,
+ "decision_reason":"valid frame: 4-byte payload, CRC-8 OK",
+ "rx_method":"goertzel",
+ "detection":{"channel_present":true,"active_frames":151,
+              "total_frames":250,"active_ratio":0.604,
+              "min_tonal_frames":8,"min_active_ratio":0.03,
+              "band_hz":[900,3000],"profile":"audible"},
+ "sync":{"enabled":true,"require":false,"pattern":"PQP","found":true,
+         "locked":true,"start_aligned":true,"matched_frames":41,
+         "lock_frame":8,"start_frame":54,
+         "lock_time_sec":0.09443,"start_time_sec":0.60554}}
+```
+
+Sessiz odada veya gecersiz WAV'da da sozlesme bozulmaz: `ok=false`,
+`status="ERROR"`, `error` ve `error_id` alanlariyla yine tek satir JSON
+uretilir. `live` modu basarisiz oldugunda sahte bir simulasyon sonucuna
+**dusulmez**. `fail_on_error=true` verilirse JSON basildiktan sonra hata
+yeniden firlatilir; varsayilan `false` ile surec `0` ile ciker ve karar
+tuketiciye birakilir.
+
+```bash
+# ornek: yalnizca kabul edilen paketin payload'ini al
+octave --no-gui \
+  --eval "addpath('tools'); cli_listen('input','out/audible/tx_frame_sync.wav');" \
+  | jq -r 'select(.ok and .accepted) | .payload_hex'
+```
+
+> **Donanim notu:** `make listen-live` gercek mikrofon ve calisan bir ses
+> sunucusu gerektirir. CI'da `make listen FILE=...` (dosya modu) kullanilir.
+
 Yeni bir sembol/frekans eklemek icin `cfg.symbols` ile `cfg.freqs`
 uzunluklarini birlikte guncelleyin ve `cfg.band` degerini yeni tonlari
 kapsayacak sekilde genisletin. `config()` DFA durumlarini ve gecis tablosunu
@@ -701,6 +789,7 @@ ALL TESTS PASSED
  frame=ACCEPT (payload=DEADBEEF, integ=1) | tampered=REJECT | format=REJECT
  sync: capture=6/6 | lock_found=1 | preamble=PQP
  loopback: sim=ACCEPT file=ACCEPT | calib_prom=11.0 | mc_channel=[1 1]
+ cli: file=ACCEPT noise=IDLE error=1 | oneline=1
 ```
 
 Testler; konfigurasyon/DFA tablosunu, cerceveleme ve Goertzel fonksiyonlarini,
@@ -712,7 +801,8 @@ bozulmasi -> `integrity_error`, format hatasi), Faz 2 preamble
 senkronizasyonunu (0-2 s rastgele on gecikmede `6/6` paket yakalama, yanlis
 senkron yok, zorunlu preamble reddi), Faz 3 loopback hattini (sim + dosya
 modunda ACCEPT, JSON telemetri, kalibrasyon onerileri, kanal gecisli Monte
-Carlo) ve Monte Carlo fonksiyonunu kapsar.
+Carlo), Faz 4 `cli_listen` arayuzunu (tek satir JSON, ACCEPT/IDLE/hata
+sozlesmesi, `json_out`) ve Monte Carlo fonksiyonunu kapsar.
 
 ## Monte Carlo analizi
 

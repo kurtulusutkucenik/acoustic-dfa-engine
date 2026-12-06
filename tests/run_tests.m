@@ -478,6 +478,54 @@ assert(r_mc_ch.channel_limits.freq_offset_hz == ...
        cfg.analysis.channel.freq_offset_hz);
 
 % ---------------------------------------------------------------------
+% 12. Faz 4: headless CLI telemetrisi (tek satir JSON)
+% ---------------------------------------------------------------------
+
+% 12a. Dosya modu: loopback RX WAV -> tek satir JSON + schema
+cli_out = evalc("cli_listen('input', res_lb.paths.wav_rx, 'profile', 'audible', 'json_out', fullfile(tmpdir, 'cli.json'));");
+cli_out = strtrim(cli_out);
+assert(isempty(strfind(cli_out, sprintf('\n'))));
+C_cli = jsondecode(cli_out);
+assert(C_cli.ok == true);
+assert(strcmp(C_cli.schema, 'acoustic-dfa.telemetry/1.0'));
+assert(strcmp(C_cli.engine_version, cfg.version));
+assert(strcmp(C_cli.mode, 'file'));
+assert(strcmp(C_cli.status, 'ACCEPT'));
+assert(C_cli.accepted && C_cli.integrity_ok && C_cli.crc8_match);
+assert(strcmp(C_cli.payload_hex, 'DEADBEEF'));
+assert(C_cli.sync.found && C_cli.sync.start_aligned);
+assert(C_cli.detection.channel_present);
+assert(C_cli.sample_rate_hz == cfg.fs);
+cfg_cli = config('audible', '', 'frame');
+assert(isequal(C_cli.detection.band_hz(:), cfg_cli.band(:)));
+assert(C_cli.duration_sec > 0);
+C_cli_file = jsondecode(fileread(fullfile(tmpdir, 'cli.json')));
+assert(strcmp(C_cli_file.status, 'ACCEPT'));
+assert(strcmp(C_cli_file.payload_hex, 'DEADBEEF'));
+
+% 12b. Yalnizca gurultu: tek satir JSON, IDLE, yanlis kabul yok
+cli_noise_out = evalc("cli_listen('input', fullfile(tmpdir, 'noise.wav'), 'profile', 'audible');");
+cli_noise_out = strtrim(cli_noise_out);
+assert(isempty(strfind(cli_noise_out, sprintf('\n'))));
+C_noise = jsondecode(cli_noise_out);
+assert(C_noise.ok == true);
+assert(strcmp(C_noise.status, 'IDLE'));
+assert(~C_noise.accepted);
+assert(~C_noise.detection.channel_present);
+assert(~C_noise.sync.found);
+
+% 12c. Hata yolu: gecersiz WAV yolu -> ok=false, tek satir JSON
+cli_err_out = evalc("cli_listen('input', fullfile(tmpdir, 'yok.wav'));");
+cli_err_out = strtrim(cli_err_out);
+assert(isempty(strfind(cli_err_out, sprintf('\n'))));
+C_err = jsondecode(cli_err_out);
+assert(C_err.ok == false);
+assert(strcmp(C_err.status, 'ERROR'));
+assert(strcmp(C_err.mode, 'file'));
+assert(~isempty(C_err.error));
+assert(~C_err.accepted);
+
+% ---------------------------------------------------------------------
 % Temizlik ve ozet
 % ---------------------------------------------------------------------
 rmdir(tmpdir, 's');
@@ -500,3 +548,5 @@ printf(' loopback: sim=%s file=%s | calib_prom=%.1f | mc_channel=%s\n', ...
        res_lb.status, res_lbf.status, ...
        cal_n.recommended.min_prominence_db, ...
        mat2str(r_mc_ch.p_accept, 2));
+printf(' cli: file=%s noise=%s error=%d | oneline=1\n', ...
+       C_cli.status, C_noise.status, ~C_err.ok);

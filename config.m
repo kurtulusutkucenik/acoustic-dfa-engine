@@ -37,7 +37,7 @@ function cfg = config(profile, sequence, mode)
   % 1. Temel proje ve ornekleme bilgileri
   % ---------------------------------------------------------------------
   cfg.project = 'acoustic-dfa-engine';
-  cfg.version = '1.4.0';
+  cfg.version = '1.5.0';
   cfg.fs      = 44100;          % Ornekleme frekansi [Hz]
 
   % Analiz penceresi: fs / 30 = 1470 ornek -> 30 Hz FFT bin araligi.
