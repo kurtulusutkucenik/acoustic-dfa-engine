@@ -14,6 +14,8 @@ projesi.
 
 [![octave-ci](https://github.com/kurtulusutkucenik/acoustic-dfa-engine/actions/workflows/octave-ci.yml/badge.svg)](https://github.com/kurtulusutkucenik/acoustic-dfa-engine/actions/workflows/octave-ci.yml)
 
+> Yol haritası ve faz takibi: [`PLAN.md`](PLAN.md)
+
 ## Ne yapar?
 
 - **MFSK verici:** `S`, `A`, `B`, `E` sembollerini 300 Hz aralikli
