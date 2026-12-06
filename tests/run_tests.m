@@ -218,6 +218,130 @@ assert(all(r_mc.p_false_alarm_ids <= 0.2));
 assert(all(isfinite(r_mc.mean_tonal_frames)));
 
 % ---------------------------------------------------------------------
+% 9. Faz 1: gercek over-the-air payload cercevesi + gomulu CRC-8
+% ---------------------------------------------------------------------
+cfg_f = config('audible', '', 'frame');
+assert(cfg_f.frames.enabled);
+assert(numel(cfg_f.symbols) == 18);
+assert(numel(cfg_f.freqs) == 18);
+assert(numel(cfg_f.dfa.state_names) == cfg_f.dfa.accept_state);
+assert(strcmp(cfg_f.dfa.mode, 'frame'));
+assert(strcmp(cfg_f.frames.alphabet(1), cfg_f.frames.start_symbol));
+assert(strcmp(cfg_f.frames.alphabet(end), cfg_f.frames.end_symbol));
+
+% 9a. Kodlama: bayt -> nibble -> sembol + CRC-8
+payload = uint8([0xDE 0xAD 0xBE 0xEF]);
+fr_enc  = frame_encode(payload, cfg_f);
+assert(fr_enc.crc8 == crc8(payload));
+assert(numel(fr_enc.symbol_string) == 1 + 2*numel(payload) + 2 + 1);
+assert(fr_enc.symbol_string(1) == cfg_f.frames.start_symbol);
+assert(fr_enc.symbol_string(end) == cfg_f.frames.end_symbol);
+assert(numel(fr_enc.payload_symbols) == 8);
+assert(all(ismember(fr_enc.payload_symbols, cfg_f.frames.data_symbols)));
+
+% 9b. Uctan uca: TX(WAV) -> DSP -> DFA; payload + CRC dogrulanir
+cfg_f.tx.snr_db = 20;
+wav_f = fullfile(tmpdir, 'frame.wav');
+[~, meta_f] = tx_modulator(payload, cfg_f, wav_f);
+assert(strcmp(meta_f.mode, 'frame'));
+assert(meta_f.frame.crc8 == fr_enc.crc8);
+
+[sym_f, info_f] = dsp_frontend(wav_f, cfg_f);
+[rpt_f, trc_f] = dfa_engine(sym_f, cfg_f, info_f, fullfile(tmpdir, 'frame.json'));
+assert(strcmp(rpt_f.status, 'ACCEPT'));
+assert(rpt_f.accepted);
+assert(rpt_f.integrity_ok);
+assert(rpt_f.structural_ok);
+assert(rpt_f.crc8_match);
+assert(rpt_f.alarm_count == 0);
+assert(isequal(rpt_f.payload_bytes(:), double(payload(:))));
+assert(strcmp(rpt_f.payload_hex, 'DEADBEEF'));
+assert(rpt_f.received_crc8 == fr_enc.crc8);
+assert(strcmp(rpt_f.ids.threat_level, 'authorized'));
+assert(strcmp(trc_f.state_names{end}, ...
+       cfg_f.dfa.state_names{cfg_f.dfa.accept_state}));
+
+Rf = jsondecode(fileread(fullfile(tmpdir, 'frame.json')));
+assert(Rf.accepted == true);
+assert(Rf.integrity_ok == true);
+assert(strcmp(Rf.payload_hex, 'DEADBEEF'));
+
+% 9c. Tekrar eden nibble'lar (11 22 33 44) kaybolmamali (burst segmentasyonu)
+p_rep = uint8([0x11 0x22 0x33 0x44]);
+fr_rep = frame_encode(p_rep, cfg_f);
+assert(numel(fr_rep.symbol_string) == 1 + 8 + 2 + 1);
+[y_rep, ~] = tx_modulator(p_rep, cfg_f);
+[sym_rep, info_rep] = dsp_frontend(y_rep, cfg_f);
+[rpt_rep, ~] = dfa_engine(sym_rep, cfg_f, info_rep);
+assert(strcmp(rpt_rep.status, 'ACCEPT'));
+assert(strcmp(rpt_rep.payload_hex, '11223344'));
+
+% 9d. Sembol bozulmasi (payload nibble degisimi) -> integrity_error
+clean_bursts = fr_enc.symbol_string;
+tampered = clean_bursts;
+tampered(2) = 'F';
+if tampered(2) == clean_bursts(2)
+  tampered(2) = '0';
+end
+frames_t = frame_frames_from_symbols(tampered, cfg_f);
+[rpt_t, ~] = dfa_engine(frames_t, cfg_f, []);
+assert(strcmp(rpt_t.status, 'REJECT'));
+assert(~rpt_t.integrity_ok);
+assert(~rpt_t.crc8_match);
+assert(rpt_t.alarm_count >= 1);
+assert(any(strncmp(rpt_t.alarms, 'integrity_error', 15)));
+assert(strcmp(rpt_t.ids.threat_level, 'tampered'));
+
+% 9e. Format hatasi: END sembolu bozulunca frame_format_error
+broken = clean_bursts;
+broken(end) = '0';   % 'Z' yerine veri sembolu
+frames_b = frame_frames_from_symbols(broken, cfg_f);
+[rpt_b2, ~] = dfa_engine(frames_b, cfg_f, []);
+assert(strcmp(rpt_b2.status, 'REJECT'));
+assert(any(strncmp(rpt_b2.alarms, 'frame_format_error', 18)));
+
+% 9f. Bozulmamis yapay cerceve -> ACCEPT (fiziksel katman atlanir)
+frames_ok = frame_frames_from_symbols(clean_bursts, cfg_f);
+[rpt_ok, trc_ok] = dfa_engine(frames_ok, cfg_f, []);
+assert(strcmp(rpt_ok.status, 'ACCEPT'));
+assert(rpt_ok.integrity_ok);
+assert(strcmp(trc_ok.state_names{end}, ...
+       cfg_f.dfa.state_names{cfg_f.dfa.accept_state}));
+
+% 9g. Yalnizca gurultu: cerceve modu yanlis kabul uretmemeli
+cfg_fn = cfg_f;
+n_false_accept = 0;
+for t = 1:5
+  randn('seed', 6100 + t);
+  noise_f = cfg.demo.noise_rms * randn(round(1.5*cfg_fn.fs), 1);
+  [sym_nf, info_nf] = dsp_frontend(noise_f, cfg_fn);
+  [rpt_nf, ~] = dfa_engine(sym_nf, cfg_fn, info_nf);
+  if rpt_nf.accepted
+    n_false_accept = n_false_accept + 1;
+  end
+end
+assert(n_false_accept == 0);
+
+% 9h. Kanal bozulmalari (frekans/saat kaymasi + yanki) altinda butunluk korunur
+cfg_fc = cfg_f;
+cfg_fc.tx.snr_db = 20;
+[y_fc, ~] = tx_modulator(payload, cfg_fc);
+cfg_fc.channel.enabled        = true;
+cfg_fc.channel.freq_offset_hz = 15;
+cfg_fc.channel.clock_ppm      = 120;
+cfg_fc.channel.delay_ms       = 18;
+cfg_fc.channel.jitter_ms      = 2;
+cfg_fc.channel.echo_delay_ms  = 12;
+cfg_fc.channel.echo_gain      = 0.28;
+[ych_f, ch_f] = channel_sim(y_fc, cfg_fc);
+[sym_fc, info_fc] = dsp_frontend(ych_f, cfg_fc);
+info_fc.channel = ch_f;
+[rpt_fc, ~] = dfa_engine(sym_fc, cfg_fc, info_fc);
+assert(strcmp(rpt_fc.status, 'ACCEPT'));
+assert(rpt_fc.integrity_ok);
+assert(strcmp(rpt_fc.payload_hex, 'DEADBEEF'));
+
+% ---------------------------------------------------------------------
 % Temizlik ve ozet
 % ---------------------------------------------------------------------
 rmdir(tmpdir, 's');
@@ -230,3 +354,6 @@ printf(' fft=%s | ultrasonic=%s | snr=-8dB=%s\n', ...
 printf(' channel=%s | custom=%s | mc_detect=%.2f/%.2f | crc8=%d\n', ...
        rpt_ch.status, rpt_custom.status, r_mc.p_detect(1), ...
        r_mc.p_detect(2), crc8('123456789'));
+printf(' frame=%s (payload=%s, integ=%d) | tampered=%s | format=%s\n', ...
+       rpt_f.status, rpt_f.payload_hex, rpt_f.integrity_ok, ...
+       rpt_t.status, rpt_b2.status);

@@ -5,26 +5,44 @@ function [y, meta] = tx_modulator(symbols, cfg, wav_path)
 %   [y, meta] = tx_modulator(symbols, cfg, wav_path)
 %
 %   symbols  : 'SABE' gibi karakter dizisi veya {'S','A','B','E'} hucresi
+%              Cerceve modunda (cfg.frames.enabled=true) ise bu arguman ham
+%              payload'dur: bayt vektoru, ASCII metin veya '0x...' hex metni.
 %   cfg      : config() ciktisi
 %   wav_path : opsiyonel .wav cikis yolu ('' ise dosya yazilmaz)
 %
 %   y        : zaman sinyali (AWGN eklenmis olabilir), N x 1
 %   meta     : sembol konumlari, frekanslar, SNR ve tohum bilgisi
+%              Cerceve modunda meta.frame altinda payload/CRC/kodlama bilgisi
+%              bulunur.
 %
 %   Her sembol, kenarlari yumusak (raised-cosine) bir sinus tonudur.
 %   Semboller arasinda guard silence bulunur. AWGN, aktif ton gucune
 %   gore tanimlanir; boylece SNR farkli mesaj uzunluklarinda tutarli olur.
 %   Tepe siniri asilirsa sinyal ve gurultu birlikte olceklenir (SNR korunur).
+%
+%   Cerceve modu (Faz 1): verilen payload frame_encode ile
+%   [START] + [PAYLOAD] + [CRC8] + [END] sembol dizisine kodlanir, sonra
+%   bu dizinin tonlari uretilir. CRC-8 hava boslugundan tasinan gercek
+%   veri uzerinden hesaplandigi icin alici tarafinda butunluk dogrulanabilir.
 
   if nargin < 3
     wav_path = '';
   end
 
-  if iscellstr(symbols)
-    symbols = [symbols{:}];
+  frame = [];
+  if is_frame_mode(cfg)
+    % Ilk arguman ham payload; coding + CRC burada yapilir.
+    frame   = frame_encode(symbols, cfg);
+    symbols = frame.symbol_string;
+    symbols = upper(char(symbols));
+    symbols = symbols(~isspace(symbols));
+  else
+    if iscellstr(symbols)
+      symbols = [symbols{:}];
+    end
+    symbols = upper(char(symbols));
+    symbols = symbols(~isspace(symbols));
   end
-  symbols = upper(char(symbols));
-  symbols = symbols(~isspace(symbols));
 
   if isempty(symbols)
     error('tx_modulator:empty', 'En az bir sembol gerekli.');
@@ -123,4 +141,11 @@ function [y, meta] = tx_modulator(symbols, cfg, wav_path)
   meta.seed             = cfg.tx.seed;
   meta.profile          = cfg.profile;
   meta.wav_path         = wav_path;
+
+  if ~isempty(frame)
+    meta.mode  = 'frame';
+    meta.frame = frame;
+  else
+    meta.mode  = 'command';
+  end
 end

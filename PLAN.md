@@ -4,9 +4,10 @@
 > tamamlandığında checkbox'lar güncellenir ve `make verify` / CI sonucu buraya
 > not edilir.
 >
-> **Mevcut baseline (2026-12-07):** commit `cf33c4c`, GitHub Actions
-> `octave-ci` başarılı, `make test` → `ALL TESTS PASSED`, duyulabilir ve
-> ultrasonik profiller → `ACCEPT`.
+> **Mevcut durum (2026-12-07):** v0.1 baseline (`cf33c4c`) + Faz 1 payload
+> çerçevesi tamamlandı. `make verify` → `ALL TESTS PASSED`; duyulabilir ve
+> ultrasonik profiller `ACCEPT`; çerçeve modu payload + CRC-8 bütünlük
+> doğrulaması ile çalışıyor.
 
 ## Mimari Kurallar (Ajan Kısıtları)
 - **Ortam:** Yalnızca GNU Octave (9.4+) + `octave-signal` paketi. Kapalı kaynak MATLAB toolbox yasak.
@@ -25,12 +26,13 @@
 
 ---
 
-## Faz 1: Gerçek Over-the-Air Payload & Gömülü CRC-8 (Sıradaki Adım)
+## Faz 1: Gerçek Over-the-Air Payload & Gömülü CRC-8 (Tamamlandı — 2026-12-07)
 **Hedef:** CRC-8'i yalnızca gözlenen dizinin parmak izi olmaktan çıkarıp, hava boşluğundan taşınan gerçek veri yükünün (payload) bütünlük doğrulamasına dönüştürmek.
-- [ ] `config.m`: Veri alfabesi (örn. 4-bit nibble veya 8-sembollü MFSK) ve çerçeve formatı (`[SYNC/START] + [PAYLOAD (N sembol)] + [CRC8 (2 sembol)] + [END]`) tanımla.
-- [ ] `tx_modulator.m`: Verilen ham byte/hex payload'u sembol dizisine kodla ve sonuna hesaplanan CRC-8 sembollerini ekle.
-- [ ] `dfa_engine.m`: `q_accept` öncesinde payload sembollerini tamponla (buffer), alıcıda CRC-8 hesapla ve iletilen CRC sembolleriyle karşılaştır (uyuşmazlıkta `integrity_error` alarmı üret).
-- [ ] `tests/run_tests.m`: Bit/sembol bozulması enjekte edilen paketin DFA tarafından yakalandığını doğrulayan test ekle.
+- [x] `config.m`: 16-ary (nibble) veri alfabesi (`0-9A-F`) + `S`/`Z` kontrol tonları; çerçeve formatı `[START] + [PAYLOAD (2N sembol)] + [CRC8 (2 sembol)] + [END]`; `config(..., 'frame')` ile 18 tonlu fiziksel katman ve lineer çerçeve DFA'sı.
+- [x] `lib/frame_encode.m` + `tx_modulator.m`: Ham byte/hex/ASCII payload'u nibble sembollerine kodlar ve payload baytları üzerinden hesaplanan CRC-8'i 2 sembol olarak çerçeveye ekler.
+- [x] `dfa_engine.m`: `q_accept` öncesinde burst segmentasyonu ile payload sembollerini tamponlar, alıcıda CRC-8'i yeniden hesaplar, iletilen CRC ile karşılaştırır; uyuşmazlıkta `integrity_error`, yapısal bozulmada `frame_format_error` alarmı üretir. Tehdit sınıfı `tampered`/`authorized`/`unauthorized`.
+- [x] `tests/run_tests.m`: Sembol bozulması enjekte edilen paketin `integrity_error` ile reddedildiğini, bozulmamış paketin kabul edildiğini, tekrar eden nibble'ların korunduğunu, format hatasının yakalandığını ve gürültüde yanlış kabul olmadığını doğrulayan testler.
+- [x] Doğrulama: `make verify` + `tests/run_tests.m` yeşil; çerçeve modu duyulabilir/ultrasonik profillerde −12 dB'e kadar `ACCEPT` + `integrity_ok`; kanal bozulmalarında (frekans/saat kayması + yankı) bütünlük korunur.
 
 ## Faz 2: Senkronizasyon & Preamble (Başlangıç Tespiti)
 **Hedef:** Sabit başlangıç noktası varsayımını kaldırıp, rastgele sessizlik/gürültü sonrasında gelen paketi otomatik yakalamak.
@@ -54,7 +56,7 @@
 | Tarih | Faz | Durum | Not |
 |---|---|---|---|
 | 2026-12-07 | v0.1 | Tamamlandı | Baseline commit `cf33c4c`; CI ve regresyon testleri yeşil. |
-| — | Faz 1 | Bekliyor | Sıradaki çalışma: payload + gömülü CRC-8. |
-| — | Faz 2 | Bekliyor | Faz 1 tamamlanmadan başlanmayacak. |
+| 2026-12-07 | Faz 1 | Tamamlandı | 16-ary payload çerçevesi + gömülü CRC-8; `make verify` yeşil, −12 dB'e kadar `integrity_ok`. |
+| — | Faz 2 | Sıradaki | Preamble + kayan pencere senkronizasyonu; Faz 2'ye Faz 1 onayıyla başlanacak. |
 | — | Faz 3 | Bekliyor | Donanım/loopback gereksinimi var. |
 | — | Faz 4 | Bekliyor | JSON telemetri arayüzü. |

@@ -216,9 +216,85 @@ printf(' JSON -> %s\n', cfg.output.json_channel);
 disp(json_channel);
 
 % -----------------------------------------------------------------------
-% 6. Uretilen dosyalar
+% 6. Faz 1: gercek over-the-air payload cercevesi + gomulu CRC-8
 % -----------------------------------------------------------------------
-printf('\n[6] ARTIFACTS\n');
+printf('\n[6] OVER-THE-AIR PAYLOAD FRAME (Phase 1)\n');
+printf('--------------------------------------------------------------\n');
+
+cfg_frame = config(cfg.profile, '', 'frame');
+cfg_frame.tx.snr_db    = 20;
+cfg_frame.plot.enabled = logical(cfg.plot.enabled);
+
+payload_frame = cfg.demo.frame_payload_bytes;
+fr_enc = frame_encode(payload_frame, cfg_frame);
+
+printf(' Band        : [%d, %d] Hz | %d tones (START + 16 data + END)\n', ...
+       cfg_frame.band(1), cfg_frame.band(2), numel(cfg_frame.freqs));
+printf(' Payload     : %s (%d bytes)\n', ...
+       mat2str(double(payload_frame)), numel(payload_frame));
+printf(' Frame       : %s\n', fr_enc.layout);
+printf(' Symbols     : %s\n', fr_enc.symbol_string);
+printf(' CRC-8 (TX)  : 0x%02X\n', fr_enc.crc8);
+
+[y_frame, meta_frame] = tx_modulator(payload_frame, cfg_frame, ...
+                                     cfg_frame.output.wav_frame);
+printf(' TX : %d samples (%.3f s), WAV -> %s\n', ...
+       numel(meta_frame.active_mask), meta_frame.duration, ...
+       cfg_frame.output.wav_frame);
+
+[sym_frame, info_frame] = dsp_frontend(cfg_frame.output.wav_frame, cfg_frame);
+[rpt_frame, trc_frame, json_frame] = dfa_engine(sym_frame, cfg_frame, ...
+                                                info_frame, ...
+                                                cfg_frame.output.json_frame);
+
+printf(' RX bursts   : %s\n', rpt_frame.observed_sequence);
+printf(' DFA  : status=%s | integrity=%d | crc_match=%d | threat=%s\n', ...
+       rpt_frame.status, rpt_frame.integrity_ok, rpt_frame.crc8_match, ...
+       rpt_frame.ids.threat_level);
+printf(' RX payload  : %s (recv CRC-8 0x%02X, computed 0x%02X)\n', ...
+       rpt_frame.payload_hex, rpt_frame.received_crc8, ...
+       rpt_frame.computed_crc8);
+if rpt_frame.alarm_count > 0
+  for k = 1:rpt_frame.alarm_count
+    printf('      alarm[%d]: %s\n', k, rpt_frame.alarms{k});
+  end
+end
+printf(' JSON -> %s\n', cfg_frame.output.json_frame);
+
+% Bozulma demosu: payload sembolune sembol duzeyinde hata enjekte et.
+tampered = fr_enc.symbol_string;
+tampered(2) = 'F';
+if tampered(2) == fr_enc.symbol_string(2)
+  tampered(2) = '0';
+end
+frames_tamper = frame_frames_from_symbols(tampered, cfg_frame);
+[rpt_tamper, ~, json_tamper] = dfa_engine(frames_tamper, cfg_frame, [], ...
+                                          cfg_frame.output.json_frame_tamper);
+printf('\n Tampered    : %s (1 payload sembolu bozuldu)\n', tampered);
+printf(' DFA  : status=%s | integrity=%d | alarms=%d | threat=%s\n', ...
+       rpt_tamper.status, rpt_tamper.integrity_ok, ...
+       rpt_tamper.alarm_count, rpt_tamper.ids.threat_level);
+for k = 1:rpt_tamper.alarm_count
+  printf('      alarm[%d]: %s\n', k, rpt_tamper.alarms{k});
+end
+printf(' JSON -> %s\n', cfg_frame.output.json_frame_tamper);
+
+if cfg_frame.plot.enabled
+  try
+    png_frame = fullfile(cfg.output.dir, 'frame_report.png');
+    png_file = render_report(y_frame, cfg.fs, cfg_frame, ...
+                             info_frame, trc_frame, rpt_frame, png_frame);
+    printf(' PNG  -> %s\n', png_file);
+  catch err
+    warning('main_sim:render', 'Cerceve grafigi uretilemedi: %s', err.message);
+    close all;
+  end
+end
+
+% -----------------------------------------------------------------------
+% 7. Uretilen dosyalar
+% -----------------------------------------------------------------------
+printf('\n[7] ARTIFACTS\n');
 printf('--------------------------------------------------------------\n');
 files = dir(fullfile(cfg.output.dir, '*'));
 for k = 1:numel(files)

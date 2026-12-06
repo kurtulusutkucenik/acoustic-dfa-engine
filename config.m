@@ -1,15 +1,22 @@
-function cfg = config(profile, sequence)
+function cfg = config(profile, sequence, mode)
 % CONFIG - Akustik gizli kanal / DFA projesinin tek merkezli yapilandirmasi.
 %
 %   cfg = config()                   -> varsayilan (audible, SABE)
 %   cfg = config('audible')          -> 1.2 - 2.1 kHz test bandi
 %   cfg = config('ultrasonic')       -> 18.0 - 18.9 kHz ultrasonik band
 %   cfg = config('audible', 'SAE')   -> farkli bir kabul dizisi
+%   cfg = config('audible', '', 'frame')
+%       -> Faz 1 payload cerceve modu: 16-ary veri alfabesi + gomulu CRC-8
 %
 %   Tum moduller (tx_modulator, dsp_frontend, dfa_engine, main_sim) ayni
 %   cfg yapisini kullanir. Profil secildikten sonra alanlar elle de
 %   degistirilebilir; ancak cfg.symbols ile cfg.freqs uzunluklari esit
 %   olmalidir.
+%
+%   mode = 'frame' (veya 'payload') secildiginde cfg.frames.enabled=true olur,
+%   fiziksel alfabe 18 tona genisletilir (START + 16 veri + END) ve DFA
+%   lineer bir payload/CRC zincirine donusur. Varsayilan (bos) modda eski
+%   komut protokolu (SABE) davranisi aynen korunur.
 %
 %   Not: Bu proje yalnizca yetkili laboratuvar / egitim ortamlarinda
 %   akustik kanal analizi icin tasarlanmistir.
@@ -19,11 +26,17 @@ function cfg = config(profile, sequence)
   end
   profile = lower(char(profile));
 
+  if nargin < 3 || isempty(mode)
+    mode = '';
+  end
+  mode = lower(char(mode));
+  frame_mode = strcmp(mode, 'frame') || strcmp(mode, 'payload');
+
   % ---------------------------------------------------------------------
   % 1. Temel proje ve ornekleme bilgileri
   % ---------------------------------------------------------------------
   cfg.project = 'acoustic-dfa-engine';
-  cfg.version = '1.1.0';
+  cfg.version = '1.2.0';
   cfg.fs      = 44100;          % Ornekleme frekansi [Hz]
 
   % Analiz penceresi: fs / 30 = 1470 ornek -> 30 Hz FFT bin araligi.
@@ -207,6 +220,11 @@ function cfg = config(profile, sequence)
   cfg.output.json_channel     = fullfile(cfg.output.dir, 'dfa_report_channel.json');
   cfg.output.png_report       = fullfile(cfg.output.dir, 'simulation_report.png');
 
+  % Faz 1: payload cercevesi ciktilari
+  cfg.output.wav_frame        = fullfile(cfg.output.dir, 'tx_frame.wav');
+  cfg.output.json_frame       = fullfile(cfg.output.dir, 'dfa_report_frame.json');
+  cfg.output.json_frame_tamper= fullfile(cfg.output.dir, 'dfa_report_frame_tamper.json');
+
   cfg.plot.enabled     = true;
   cfg.plot.toolkit     = 'gnuplot'; % Basliksiz (headless) PNG icin guvenli
   cfg.plot.dpi         = 110;
@@ -228,5 +246,103 @@ function cfg = config(profile, sequence)
   cfg.demo.channel.delay_ms       = 18;
   cfg.demo.channel.echo_delay_ms  = 12;
   cfg.demo.channel.echo_gain      = 0.28;
+
+  % Faz 1 demosu icin varsayilan payload (0xDEADBEEF).
+  cfg.demo.frame_payload_bytes    = uint8([222 173 190 239]);
+
+  % ---------------------------------------------------------------------
+  % 11. Faz 1: Gercek over-the-air payload cercevesi (gomulu CRC-8)
+  % ---------------------------------------------------------------------
+  % 16-ary (nibble) veri alfabesi + ayri START/END kontrol tonlari.
+  % Cerceve: [START] + [PAYLOAD (2N veri sembolu)] + [CRC8 (2 sembol)] + [END]
+  frames = struct();
+  frames.enabled         = frame_mode;
+  frames.payload_bytes   = 4;                    % sabit payload uzunlugu (bayt)
+  frames.bits_per_symbol = 4;                    % nibble -> 16-ary MFSK
+  frames.crc_bits        = 8;
+  frames.crc_symbols     = 2;                    % 8 bit / 4 bit = 2 sembol
+  frames.start_symbol    = 'S';                  % kontrol tonu (veri degil)
+  frames.end_symbol      = 'Z';                  % kontrol tonu (veri degil)
+  frames.data_symbols    = '0123456789ABCDEF';   % 16 veri sembolu (nibble)
+
+  % 18 ton: START + 16 veri + END. Profil bandina gore yerlestirilir.
+  switch cfg.profile
+    case 'ultrasonic'
+      f_base    = 17600;
+      f_spacing = 100;
+      f_band    = [17500, 19400];
+    otherwise
+      f_base    = 1000;
+      f_spacing = 100;
+      f_band    = [900, 2800];
+  end
+  frames.freqs    = f_base + f_spacing * (0:17);
+  frames.band     = f_band;
+  frames.alphabet = [frames.start_symbol, frames.data_symbols, frames.end_symbol];
+
+  if numel(frames.alphabet) ~= numel(frames.freqs)
+    error('config:frames', 'Cerceve alfabesi ve frekans sayisi esit degil.');
+  end
+  if max(frames.freqs) >= cfg.fs / 2
+    error('config:frames', 'Cerceve frekanslarindan biri Nyquist sinirini asiyor.');
+  end
+  if min(diff(sort(frames.freqs))) <= 2 * cfg.fs / cfg.frame_len
+    error('config:frames', 'Cerceve tonlari arasi mesafe cozunurluk icin yetersiz.');
+  end
+
+  cfg.frames = frames;
+
+  if frame_mode
+    % Fiziksel katman alfabesini/bandini cerceveye gore degistir; boylece
+    % dsp_frontend ve tx_modulator degismeden 18 tonu demodule edebilir.
+    cfg.symbols = cfg.frames.alphabet;
+    cfg.freqs   = cfg.frames.freqs;
+    cfg.band    = cfg.frames.band;
+
+    % 18 tonlu kumede tepe guc payi kucuk oldugu icin esikler esnetilir.
+    % Adaptif taban, dar ton kumesinde bos bin bulamadigindan kapatilir.
+    cfg.rx.min_prominence_db = 8.0;
+    cfg.rx.min_peak_fraction = 0.30;
+    cfg.rx.adaptive_floor    = false;
+
+    % Lineer cerceve DFA'si: q0 -> q_start -> payload_1..P -> crc_1..C -> q_accept
+    P = cfg.frames.payload_bytes * (8 / cfg.frames.bits_per_symbol);
+    C = cfg.frames.crc_symbols;
+    ntrans  = 1 + P + C + 1;      % START + payload + CRC + END
+    nstates = ntrans + 1;         % + baslangic (idle) durumu
+
+    names  = cell(1, nstates);
+    labels = cell(1, nstates);
+    names{1}  = 'q0_idle'; labels{1} = 'q0';
+    names{2}  = 'q_start'; labels{2} = 'S';
+    for i = 1:P
+      names{2+i}  = sprintf('q_payload_%d', i);
+      labels{2+i} = sprintf('P%d', i);
+    end
+    for i = 1:C
+      names{2+P+i}  = sprintf('q_crc_%d', i);
+      labels{2+P+i} = sprintf('C%d', i);
+    end
+    names{end}  = 'q_accept';
+    labels{end} = 'qA';
+
+    cfg.dfa.mode          = 'frame';
+    cfg.dfa.alphabet      = cfg.frames.alphabet;
+    cfg.dfa.delta         = [];   % cerceve modu kendi ayristiricisini kullanir
+    cfg.dfa.state_names   = names;
+    cfg.dfa.state_labels  = labels;
+    cfg.dfa.initial_state = 1;
+    cfg.dfa.accept_state  = nstates;
+    cfg.dfa.debounce      = true;
+    cfg.dfa.reset_state   = 1;
+    cfg.dfa.terminal_accept = true;
+
+    cfg.protocol.sequence    = '';
+    cfg.protocol.description = sprintf( ...
+        'Cerceve protokolu: [%c] + PAYLOAD(%d sembol) + CRC8(%d sembol) + [%c]', ...
+        cfg.frames.start_symbol, P, C, cfg.frames.end_symbol);
+  else
+    cfg.dfa.mode = 'command';
+  end
 end
 

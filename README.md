@@ -33,6 +33,11 @@ projesi.
 - **Butunluk ve tehdit sinifi:** CRC-8 mesaj parmak izi, `clear /
   authorized / unauthorized / suspicious` IDS siniflandirmasi ve JSON alarm
   kaydi.
+- **Over-the-air payload cercevesi (Faz 1):** `config(..., 'frame')` ile
+  16-ary (nibble) MFSK veri alfabesi ve
+  `[START] + PAYLOAD + CRC8 + [END]` cercevesi. CRC-8 hava boslugundan
+  tasinan gercek veri uzerinden hesaplanir; alicida yeniden hesaplanip
+  karsilastirilir, uyusmazlikta `integrity_error` alarmi uretilir.
 - **Kanal modeli:** frekans kaymasi, saat hatasi (ppm), cok yollu yanki,
   gecikme ve jitter ile gercekci bozulma testi.
 - **Monte Carlo analizi:** SNR'a bagli tespit/kabul olasiliklari ve
@@ -61,6 +66,9 @@ acoustic-dfa-engine/
 |   |-- stft_power.m      # Gorsellestirme icin STFT
 |   |-- compact_sequence.m# Run-length sembol ozeti
 |   |-- crc8.m            # CRC-8/ATM mesaj parmak izi
+|   |-- frame_encode.m    # Payload -> START+PAYLOAD+CRC8+END sembolleri
+|   |-- frame_frames_from_symbols.m # Testler icin yapay cerceve dizisi
+|   |-- is_frame_mode.m   # Cerceve modu algilama
 |   |-- monte_carlo_ids.m # Tespit/yanlis alarm olcum fonksiyonu
 |   `-- render_report.m   # Spektrogram + DFA grafigi -> PNG
 |-- tests/
@@ -409,6 +417,10 @@ Tum ayarlar `config.m` icinde tek yerde toplanmistir. Sik degistirilenler:
 | `cfg.analysis.snr_sweep` | `[12 ... -20]` | Monte Carlo SNR tablosu |
 | `cfg.ids.min_tonal_frames` | 8 | IDS minimum tonlu cerceve |
 | `cfg.demo.snr_sweep` | `[12 8 4 0 -4 -8]` | Demo SNR tablosu |
+| `cfg.frames.enabled` | `false` | Faz 1 payload cerceve modu (`config(...,'frame')`) |
+| `cfg.frames.payload_bytes` | 4 | Sabit payload uzunlugu (bayt) |
+| `cfg.frames.data_symbols` | `0-9A-F` | 16-ary (nibble) veri alfabesi |
+| `cfg.frames.start_symbol` / `end_symbol` | `S` / `Z` | Kontrol tonlari |
 
 Ornek: farkli bir kabul dizisi ve daha zorlu gurultu kosulu:
 
@@ -441,10 +453,55 @@ report = dfa_engine(sym, cfg, info);
 assert(strcmp(report.status, 'ACCEPT'));
 ```
 
+### Faz 1: over-the-air payload cercevesi
+
+`config(..., 'frame')` cagrisi 18 tonlu bir fiziksel katman kurar
+(`START` + 16 veri sembolu `0-9A-F` + `END`) ve DFA'yi lineer bir
+payload/CRC zincirine cevirir. Verici, verilen ham payload'u kodlar ve
+CRC-8'i cerceveye gömer; alici payload'u tamponlayip CRC-8'i yeniden
+hesaplar.
+
+```octave
+cfg = config('audible', '', 'frame');
+cfg.tx.snr_db = 20;
+
+payload = uint8([0xDE 0xAD 0xBE 0xEF]);   % veya '0xDEADBEEF'
+
+% 1) Cerceveyi onceden olustur (opsiyonel; raporlama icin)
+fr = frame_encode(payload, cfg);
+disp(fr.symbol_string);   % SDEADBEEFCAZ  ([S] + 8 payload + 2 CRC + [Z])
+disp(fr.crc8);            % 202 (0xCA)
+
+% 2) Uctan uca: TX -> WAV -> DSP -> DFA
+[y, meta] = tx_modulator(payload, cfg, 'out/frame.wav');
+[sym, info] = dsp_frontend(y, cfg);
+rpt = dfa_engine(sym, cfg, info);
+
+assert(rpt.integrity_ok);                 % CRC-8 tuttu
+assert(strcmp(rpt.payload_hex, 'DEADBEEF'));
+disp(rpt.ids.threat_level);               % authorized
+```
+
+Sembol duzeyinde bozulma enjekte edildiginde DFA bunu yakalar:
+
+```octave
+tampered = fr.symbol_string;
+tampered(2) = 'F';                        % bir payload nibble'i bozuldu
+frames = frame_frames_from_symbols(tampered, cfg);
+rpt = dfa_engine(frames, cfg, []);
+assert(strcmp(rpt.status, 'REJECT'));
+assert(strcmp(rpt.ids.threat_level, 'tampered'));   % integrity_error
+```
+
+`make run` / `make ultra` cikti dizininde `tx_frame.wav`,
+`dfa_report_frame.json`, `dfa_report_frame_tamper.json` ve
+`frame_report.png` artefaktlarini uretir.
+
 Yeni bir sembol/frekans eklemek icin `cfg.symbols` ile `cfg.freqs`
 uzunluklarini birlikte guncelleyin ve `cfg.band` degerini yeni tonlari
 kapsayacak sekilde genisletin. `config()` DFA durumlarini ve gecis tablosunu
-`cfg.protocol.sequence` uzerinden otomatik kurar.
+`cfg.protocol.sequence` uzerinden otomatik kurar. Cerceve modunda alfabe ve
+DFA `cfg.frames` tanimindan turetilir.
 
 ## Testler
 
@@ -460,13 +517,16 @@ ALL TESTS PASSED
  nominal=ACCEPT | unauthorized=REJECT (1 alarm) | noise=IDLE
  fft=ACCEPT | ultrasonic=ACCEPT | snr=-8dB=ACCEPT
  channel=ACCEPT | custom=ACCEPT | mc_detect=1.00/1.00 | crc8=244
+ frame=ACCEPT (payload=DEADBEEF, integ=1) | tampered=REJECT | format=REJECT
 ```
 
 Testler; konfigurasyon/DFA tablosunu, cerceveleme ve Goertzel fonksiyonlarini,
 WAV round-trip'ini, JSON parse'ini, yetkisiz mesaj reddini, gurultude yanlis
 pozitif olmadigini, FFT modunu, ultrasonik profili, CRC-8 degerini, IDS tehdit
-siniflandirmasini, kanal bozulmalarini, ozel `SAE` protokolunu ve Monte Carlo
-fonksiyonunu kapsar.
+siniflandirmasini, kanal bozulmalarini, ozel `SAE` protokolunu, Faz 1 payload
+cercevesini (kodlama, uctan uca CRC-8 dogrulamasi, tekrarli nibble'lar, sembol
+bozulmasi -> `integrity_error`, format hatasi) ve Monte Carlo fonksiyonunu
+kapsar.
 
 ## Monte Carlo analizi
 
