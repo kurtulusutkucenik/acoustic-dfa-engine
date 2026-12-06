@@ -222,14 +222,18 @@ assert(all(isfinite(r_mc.mean_tonal_frames)));
 % ---------------------------------------------------------------------
 cfg_f = config('audible', '', 'frame');
 assert(cfg_f.frames.enabled);
-assert(numel(cfg_f.symbols) == 18);
-assert(numel(cfg_f.freqs) == 18);
+assert(numel(cfg_f.symbols) == 20);
+assert(numel(cfg_f.freqs) == 20);
 assert(numel(cfg_f.dfa.state_names) == cfg_f.dfa.accept_state);
 assert(strcmp(cfg_f.dfa.mode, 'frame'));
-assert(strcmp(cfg_f.frames.alphabet(1), cfg_f.frames.start_symbol));
+assert(strcmp(cfg_f.frames.preamble_pattern, 'PQP'));
+assert(cfg_f.frames.sync.enabled);
+assert(strcmp(cfg_f.frames.alphabet(1), cfg_f.frames.preamble_symbols(1)));
+assert(strcmp(cfg_f.frames.alphabet(2), cfg_f.frames.preamble_symbols(2)));
+assert(strcmp(cfg_f.frames.alphabet(3), cfg_f.frames.start_symbol));
 assert(strcmp(cfg_f.frames.alphabet(end), cfg_f.frames.end_symbol));
 
-% 9a. Kodlama: bayt -> nibble -> sembol + CRC-8
+% 9a. Kodlama: preamble + bayt -> nibble -> sembol + CRC-8
 payload = uint8([0xDE 0xAD 0xBE 0xEF]);
 fr_enc  = frame_encode(payload, cfg_f);
 assert(fr_enc.crc8 == crc8(payload));
@@ -238,6 +242,11 @@ assert(fr_enc.symbol_string(1) == cfg_f.frames.start_symbol);
 assert(fr_enc.symbol_string(end) == cfg_f.frames.end_symbol);
 assert(numel(fr_enc.payload_symbols) == 8);
 assert(all(ismember(fr_enc.payload_symbols, cfg_f.frames.data_symbols)));
+% Faz 2: iletim dizisi preamble ile baslar, cekirdek degismez.
+assert(strcmp(fr_enc.preamble_string, cfg_f.frames.preamble_pattern));
+assert(numel(fr_enc.tx_symbol_string) == numel(fr_enc.symbol_string) + 3);
+assert(strcmp(fr_enc.tx_symbol_string(1:3), cfg_f.frames.preamble_pattern));
+assert(strcmp(fr_enc.tx_symbol_string(4:end), fr_enc.symbol_string));
 
 % 9b. Uctan uca: TX(WAV) -> DSP -> DFA; payload + CRC dogrulanir
 cfg_f.tx.snr_db = 20;
@@ -260,11 +269,20 @@ assert(rpt_f.received_crc8 == fr_enc.crc8);
 assert(strcmp(rpt_f.ids.threat_level, 'authorized'));
 assert(strcmp(trc_f.state_names{end}, ...
        cfg_f.dfa.state_names{cfg_f.dfa.accept_state}));
+% Faz 2: fiziksel paket preamble kilidi ile senkronize olmali.
+assert(isfield(info_f, 'sync'));
+assert(info_f.sync.found);
+assert(info_f.sync.start_aligned);
+assert(info_f.sync.lock_time > 0);
+assert(rpt_f.sync.found);
+assert(rpt_f.sync.start_aligned);
 
 Rf = jsondecode(fileread(fullfile(tmpdir, 'frame.json')));
 assert(Rf.accepted == true);
 assert(Rf.integrity_ok == true);
 assert(strcmp(Rf.payload_hex, 'DEADBEEF'));
+assert(Rf.sync.found == true);
+assert(Rf.sync.start_aligned == true);
 
 % 9c. Tekrar eden nibble'lar (11 22 33 44) kaybolmamali (burst segmentasyonu)
 p_rep = uint8([0x11 0x22 0x33 0x44]);
@@ -342,6 +360,68 @@ assert(rpt_fc.integrity_ok);
 assert(strcmp(rpt_fc.payload_hex, 'DEADBEEF'));
 
 % ---------------------------------------------------------------------
+% 10. Faz 2: preamble senkronizasyonu + rastgele baslangic gecikmesi
+% ---------------------------------------------------------------------
+% 10a. Kayan pencere dedektoru: alakasiz burst'larin ardindaki preamble'i bulur
+garbage = '11223344';                        % preamble oncesi veri burst'lari
+synth   = [garbage, fr_enc.tx_symbol_string];
+frames_s = frame_frames_from_symbols(synth, cfg_f);
+sync_s   = detect_preamble(frames_s, cfg_f);
+assert(sync_s.found);
+assert(sync_s.start_aligned);
+assert(strcmp(sync_s.pattern, cfg_f.frames.preamble_pattern));
+assert(sync_s.match_burst == numel(garbage) + 1);
+assert(strcmp(sync_s.bursts(sync_s.start_burst_index), ...
+              cfg_f.frames.start_symbol));
+
+% 10b. Rastgele 0-2 s on gecikme: %100 paket yakalama
+cfg_sync = cfg_f;
+cfg_sync.tx.snr_db = 18;
+[y_sync_tx, meta_sync_tx] = tx_modulator(payload, cfg_sync);
+assert(strcmp(meta_sync_tx.symbols, fr_enc.tx_symbol_string));
+
+delay_grid = [0.0 0.3 0.75 1.2 1.6 2.0];
+n_capture  = 0;
+for t = 1:numel(delay_grid)
+  rand('seed', 4000 + t);
+  delay = min(delay_grid(t) + 0.05 * rand(), 2.0);
+  nlead = round(delay * cfg_sync.fs);
+  randn('seed', 5000 + t);
+  lead  = 0.01 * randn(nlead, 1);      % on gecikme: hafif ortam gurultusu
+  y_del = [lead; y_sync_tx];
+
+  [sym_d, info_d] = dsp_frontend(y_del, cfg_sync);
+  [rpt_d, ~] = dfa_engine(sym_d, cfg_sync, info_d);
+
+  assert(strcmp(rpt_d.status, 'ACCEPT'));
+  assert(rpt_d.integrity_ok);
+  assert(strcmp(rpt_d.payload_hex, 'DEADBEEF'));
+  assert(isfield(info_d, 'sync') && info_d.sync.found);
+  assert(info_d.sync.start_aligned);
+  % Kilit, enjekte edilen gecikmeden sonra ve makul toleransta olmali.
+  assert(info_d.sync.lock_time > delay);
+  assert(info_d.sync.lock_time < delay + 0.6);
+
+  n_capture = n_capture + 1;
+end
+assert(n_capture == numel(delay_grid));   % %100 yakalama
+
+% 10c. Yalnizca gurultu: preamble kilidi alinmamali (yanlis senkron yok)
+randn('seed', 6500);
+[~, info_null] = dsp_frontend( ...
+    cfg.demo.noise_rms * randn(round(1.5 * cfg_sync.fs), 1), cfg_sync);
+assert(isfield(info_null, 'sync'));
+assert(~info_null.sync.found);
+
+% 10d. Preamble zorunlu kilinirsa yalnizca cerceve cekirdegi reddedilmeli
+cfg_req = cfg_f;
+cfg_req.frames.sync.require = true;
+[rpt_req, ~] = dfa_engine(frame_frames_from_symbols(fr_enc.symbol_string, ...
+                           cfg_req), cfg_req, []);
+assert(strcmp(rpt_req.status, 'REJECT'));
+assert(strcmp(rpt_req.ids.threat_level, 'unauthorized'));
+
+% ---------------------------------------------------------------------
 % Temizlik ve ozet
 % ---------------------------------------------------------------------
 rmdir(tmpdir, 's');
@@ -357,3 +437,6 @@ printf(' channel=%s | custom=%s | mc_detect=%.2f/%.2f | crc8=%d\n', ...
 printf(' frame=%s (payload=%s, integ=%d) | tampered=%s | format=%s\n', ...
        rpt_f.status, rpt_f.payload_hex, rpt_f.integrity_ok, ...
        rpt_t.status, rpt_b2.status);
+printf(' sync: capture=%d/%d | lock_found=%d | preamble=%s\n', ...
+       n_capture, numel(delay_grid), rpt_f.sync.found, ...
+       cfg_f.frames.preamble_pattern);

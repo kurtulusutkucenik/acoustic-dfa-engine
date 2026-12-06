@@ -38,6 +38,11 @@ projesi.
   `[START] + PAYLOAD + CRC8 + [END]` cercevesi. CRC-8 hava boslugundan
   tasinan gercek veri uzerinden hesaplanir; alicida yeniden hesaplanip
   karsilastirilir, uyusmazlikta `integrity_error` alarmi uretilir.
+- **Preamble senkronizasyonu (Faz 2):** her paketin basina Barker-benzeri
+  `P Q P` frekans preamble'i eklenir. Alici, burst dizisi uzerinde kayan
+  pencere ile preamble'i arar; kilit aldiginda START'i hizalar. Boylece
+  0-2 s rastgele sessizlik/gurultu sonrasinda gelen paket otomatik yakalanir
+  (`info.sync`, `report.sync`).
 - **Kanal modeli:** frekans kaymasi, saat hatasi (ppm), cok yollu yanki,
   gecikme ve jitter ile gercekci bozulma testi.
 - **Monte Carlo analizi:** SNR'a bagli tespit/kabul olasiliklari ve
@@ -66,9 +71,11 @@ acoustic-dfa-engine/
 |   |-- stft_power.m      # Gorsellestirme icin STFT
 |   |-- compact_sequence.m# Run-length sembol ozeti
 |   |-- crc8.m            # CRC-8/ATM mesaj parmak izi
-|   |-- frame_encode.m    # Payload -> START+PAYLOAD+CRC8+END sembolleri
+|   |-- frame_encode.m    # Payload -> PREAMBLE+START+PAYLOAD+CRC8+END
 |   |-- frame_frames_from_symbols.m # Testler icin yapay cerceve dizisi
 |   |-- is_frame_mode.m   # Cerceve modu algilama
+|   |-- burst_segment.m   # idle ile ayrilan sembol kosularini ayirir
+|   |-- detect_preamble.m # Kayan pencere preamble/START senkronizasyonu
 |   |-- monte_carlo_ids.m # Tespit/yanlis alarm olcum fonksiyonu
 |   `-- render_report.m   # Spektrogram + DFA grafigi -> PNG
 |-- tests/
@@ -296,7 +303,14 @@ out/audible/                  out/ultrasonic/
 |-- dfa_report_unauthorized.json
 |-- dfa_report_noise.json
 |-- dfa_report_channel.json
-`-- simulation_report.png
+|-- simulation_report.png
+|-- tx_frame.wav
+|-- dfa_report_frame.json
+|-- dfa_report_frame_tamper.json
+|-- frame_report.png
+|-- tx_frame_sync.wav
+|-- dfa_report_frame_sync.json
+`-- frame_sync_report.png
 
 out/analysis/
 |-- detection_analysis.csv
@@ -312,7 +326,7 @@ Tipik bir kabul raporu (JSON'dan kisaltilmis):
 ```json
 {
   "protocol": "ACOUSTIC-DFA/1.1",
-  "engine_version": "1.1.0",
+  "engine_version": "1.3.0",
   "status": "ACCEPT",
   "accepted": true,
   "final_state": "q_accept",
@@ -421,6 +435,10 @@ Tum ayarlar `config.m` icinde tek yerde toplanmistir. Sik degistirilenler:
 | `cfg.frames.payload_bytes` | 4 | Sabit payload uzunlugu (bayt) |
 | `cfg.frames.data_symbols` | `0-9A-F` | 16-ary (nibble) veri alfabesi |
 | `cfg.frames.start_symbol` / `end_symbol` | `S` / `Z` | Kontrol tonlari |
+| `cfg.frames.preamble_pattern` | `PQP` | Faz 2 Barker-benzeri preamble |
+| `cfg.frames.sync.enabled` | `true` | Kayan pencere preamble aramasi |
+| `cfg.frames.sync.require` | `false` | Preamble zorunlu mu (yoksa ilk START'a dus) |
+| `cfg.frames.sync.max_lead_sec` | 2.0 | Tolere edilen on gecikme [s] |
 
 Ornek: farkli bir kabul dizisi ve daha zorlu gurultu kosulu:
 
@@ -455,11 +473,12 @@ assert(strcmp(report.status, 'ACCEPT'));
 
 ### Faz 1: over-the-air payload cercevesi
 
-`config(..., 'frame')` cagrisi 18 tonlu bir fiziksel katman kurar
-(`START` + 16 veri sembolu `0-9A-F` + `END`) ve DFA'yi lineer bir
-payload/CRC zincirine cevirir. Verici, verilen ham payload'u kodlar ve
-CRC-8'i cerceveye gömer; alici payload'u tamponlayip CRC-8'i yeniden
-hesaplar.
+`config(..., 'frame')` cagrisi 20 tonlu bir fiziksel katman kurar
+(`P`/`Q` preamble + `START` + 16 veri sembolu `0-9A-F` + `END`) ve DFA'yi
+lineer bir payload/CRC zincirine cevirir. Verici, verilen ham payload'u
+kodlar ve CRC-8'i cerceveye gömer; alici payload'u tamponlayip CRC-8'i
+yeniden hesaplar. `fr.symbol_string` preamble'siz cerceve cekirdegini,
+`fr.tx_symbol_string` ise `[P Q P]` preamble'i dahil iletim dizisini verir.
 
 ```octave
 cfg = config('audible', '', 'frame');
@@ -497,6 +516,49 @@ assert(strcmp(rpt.ids.threat_level, 'tampered'));   % integrity_error
 `dfa_report_frame.json`, `dfa_report_frame_tamper.json` ve
 `frame_report.png` artefaktlarini uretir.
 
+### Faz 2: preamble senkronizasyonu
+
+Faz 2, sabit baslangic noktasi varsayimini kaldirir. Her paketin basina
+Barker-benzeri `P Q P` frekans preamble'i eklenir; alici bu diziyi burst
+ekseninde kayan pencere ile arar. Kilit alindiginda `START` sembolu preamble'in
+hemen ardinda hizalanir; boylece 0-2 s rastgele sessizlik/gurultu sonrasinda
+gelen paket otomatik yakalanir. `dsp_frontend` kilidi `info.sync` altinda,
+`dfa_engine` ise ayni telemetriyi `report.sync` altinda raporlar.
+
+```octave
+cfg = config('audible', '', 'frame');
+cfg.tx.snr_db = 18;
+
+payload = uint8([0xDE 0xAD 0xBE 0xEF]);
+[y, meta] = tx_modulator(payload, cfg);
+assert(strcmp(meta.symbols(1:3), cfg.frames.preamble_pattern));   % PQP
+
+% Kaydin basina 1.3 s rastgele sessizlik/gurultu ekle
+randn('seed', 42);
+y_delayed = [0.01 * randn(round(1.3 * cfg.fs), 1); y];
+
+[sym, info] = dsp_frontend(y_delayed, cfg);
+rpt = dfa_engine(sym, cfg, info);
+
+assert(info.sync.found);          % preamble kilidi alindi
+assert(info.sync.start_aligned);  % START preamble'in hemen ardinda
+assert(strcmp(rpt.status, 'ACCEPT'));
+assert(rpt.integrity_ok);
+fprintf('lock t=%.3fs, START t=%.3fs\n', ...
+        info.sync.lock_time, info.sync.start_time);
+```
+
+Preamble zorunlu kilinabilir; bu durumda preamble'siz (senkronize olmamis)
+paketler `frame_format_error` ile reddedilir:
+
+```octave
+cfg.frames.sync.require = true;
+% preamble'siz cerceve cekirdegi -> REJECT / unauthorized
+```
+
+`make run` cikti dizininde ek olarak `tx_frame_sync.wav`,
+`dfa_report_frame_sync.json` ve `frame_sync_report.png` uretilir.
+
 Yeni bir sembol/frekans eklemek icin `cfg.symbols` ile `cfg.freqs`
 uzunluklarini birlikte guncelleyin ve `cfg.band` degerini yeni tonlari
 kapsayacak sekilde genisletin. `config()` DFA durumlarini ve gecis tablosunu
@@ -518,6 +580,7 @@ ALL TESTS PASSED
  fft=ACCEPT | ultrasonic=ACCEPT | snr=-8dB=ACCEPT
  channel=ACCEPT | custom=ACCEPT | mc_detect=1.00/1.00 | crc8=244
  frame=ACCEPT (payload=DEADBEEF, integ=1) | tampered=REJECT | format=REJECT
+ sync: capture=6/6 | lock_found=1 | preamble=PQP
 ```
 
 Testler; konfigurasyon/DFA tablosunu, cerceveleme ve Goertzel fonksiyonlarini,
@@ -525,8 +588,9 @@ WAV round-trip'ini, JSON parse'ini, yetkisiz mesaj reddini, gurultude yanlis
 pozitif olmadigini, FFT modunu, ultrasonik profili, CRC-8 degerini, IDS tehdit
 siniflandirmasini, kanal bozulmalarini, ozel `SAE` protokolunu, Faz 1 payload
 cercevesini (kodlama, uctan uca CRC-8 dogrulamasi, tekrarli nibble'lar, sembol
-bozulmasi -> `integrity_error`, format hatasi) ve Monte Carlo fonksiyonunu
-kapsar.
+bozulmasi -> `integrity_error`, format hatasi), Faz 2 preamble
+senkronizasyonunu (0-2 s rastgele on gecikmede `6/6` paket yakalama, yanlis
+senkron yok, zorunlu preamble reddi) ve Monte Carlo fonksiyonunu kapsar.
 
 ## Monte Carlo analizi
 

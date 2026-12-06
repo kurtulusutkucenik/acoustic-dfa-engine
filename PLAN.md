@@ -5,9 +5,10 @@
 > not edilir.
 >
 > **Mevcut durum (2026-12-07):** v0.1 baseline (`cf33c4c`) + Faz 1 payload
-> çerçevesi tamamlandı. `make verify` → `ALL TESTS PASSED`; duyulabilir ve
-> ultrasonik profiller `ACCEPT`; çerçeve modu payload + CRC-8 bütünlük
-> doğrulaması ile çalışıyor.
+> çerçevesi + Faz 2 preamble senkronizasyonu tamamlandı. `make verify` →
+> `ALL TESTS PASSED`; duyulabilir ve ultrasonik profiller `ACCEPT`; çerçeve
+> modu payload + CRC-8 bütünlük doğrulaması ile çalışıyor ve 0–2 s rastgele
+> başlangıç gecikmesinden sonra paketi otomatik yakalıyor.
 
 ## Mimari Kurallar (Ajan Kısıtları)
 - **Ortam:** Yalnızca GNU Octave (9.4+) + `octave-signal` paketi. Kapalı kaynak MATLAB toolbox yasak.
@@ -34,11 +35,13 @@
 - [x] `tests/run_tests.m`: Sembol bozulması enjekte edilen paketin `integrity_error` ile reddedildiğini, bozulmamış paketin kabul edildiğini, tekrar eden nibble'ların korunduğunu, format hatasının yakalandığını ve gürültüde yanlış kabul olmadığını doğrulayan testler.
 - [x] Doğrulama: `make verify` + `tests/run_tests.m` yeşil; çerçeve modu duyulabilir/ultrasonik profillerde −12 dB'e kadar `ACCEPT` + `integrity_ok`; kanal bozulmalarında (frekans/saat kayması + yankı) bütünlük korunur.
 
-## Faz 2: Senkronizasyon & Preamble (Başlangıç Tespiti)
+## Faz 2: Senkronizasyon & Preamble (Başlangıç Tespiti) (Tamamlandı — 2026-12-07)
 **Hedef:** Sabit başlangıç noktası varsayımını kaldırıp, rastgele sessizlik/gürültü sonrasında gelen paketi otomatik yakalamak.
-- [ ] `config.m` & `tx_modulator.m`: Paket başına belirgin bir Barker-benzeri frekans preamble dizisi (örn. `P1-P2-P1`) ekle.
-- [ ] `dsp_frontend.m`: Kayıt başındaki rastgele gecikmeleri (0–2 sn) tolere edecek kayan pencere (sliding window) senkronizasyon kilidi yaz.
-- [ ] `tests/run_tests.m`: Rastgele başlangıç gecikmeli sinyallerde %100 paket yakalama testi ekle.
+- [x] `config.m` & `tx_modulator.m`: Paket başına Barker-benzeri frekans preamble dizisi (`P1-P2-P1` = `P Q P`) eklendi; fiziksel alfabe 20 tona genişletildi ve `frame_encode.tx_symbol_string` iletim dizisi üretildi.
+- [x] `dsp_frontend.m`: `lib/detect_preamble.m` + `lib/burst_segment.m` ile burst ekseninde kayan pencere senkronizasyon kilidi yazıldı; kilit zamanı, START hizası ve ön gecikme `info.sync` altında raporlanıyor.
+- [x] `dfa_engine.m`: START, preamble'in hemen ardındaki burst'tan hizalanıyor; `report.sync` telemetrisi ve `sync.require` ile zorunlu-preamble reddi eklendi.
+- [x] `tests/run_tests.m`: 0–2 s rastgele başlangıç gecikmeli sinyallerde `6/6` (`%100`) paket yakalama, yanlış senkron olmaması ve zorunlu preamble reddi testleri eklendi.
+- [x] Doğrulama: `make verify` + `tests/run_tests.m` yeşil; `lock_found=1`, `capture=6/6`, −12 dB'e kadar bütünlük korunuyor.
 
 ## Faz 3: Gerçek Akustik Loopback & Donanım Doğrulaması
 **Hedef:** Simülasyondan çıkıp fiziksel hoparlör-mikrofon döngüsünde (air-gap) test yapmak.
@@ -57,6 +60,6 @@
 |---|---|---|---|
 | 2026-12-07 | v0.1 | Tamamlandı | Baseline commit `cf33c4c`; CI ve regresyon testleri yeşil. |
 | 2026-12-07 | Faz 1 | Tamamlandı | 16-ary payload çerçevesi + gömülü CRC-8; `make verify` yeşil, −12 dB'e kadar `integrity_ok`. |
-| — | Faz 2 | Sıradaki | Preamble + kayan pencere senkronizasyonu; Faz 2'ye Faz 1 onayıyla başlanacak. |
-| — | Faz 3 | Bekliyor | Donanım/loopback gereksinimi var. |
+| 2026-12-07 | Faz 2 | Tamamlandı | `PQP` preamble + kayan pencere senkronizasyonu; `capture=6/6`, `make verify` yeşil. |
+| — | Faz 3 | Sıradaki | Donanım/loopback gereksinimi var; gerçek akustik döngü. |
 | — | Faz 4 | Bekliyor | JSON telemetri arayüzü. |

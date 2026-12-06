@@ -11,6 +11,8 @@
 %     3) Yalnizca ortam gurultusu: IDS yanlis pozitif kontrolu
 %     4) SNR supurme tablosu: dayaniklilik siniri
 %     5) Kanal bozulmalari: frekans/saat kaymasi, gecikme, yanki
+%     6) Faz 1: over-the-air payload cercevesi + gomulu CRC-8
+%     7) Faz 2: preamble senkronizasyonu + rastgele baslangic gecikmesi
 %
 %   Ciktilar: out/*.wav, out/*.json, out/simulation_report.png
 
@@ -233,7 +235,8 @@ printf(' Band        : [%d, %d] Hz | %d tones (START + 16 data + END)\n', ...
 printf(' Payload     : %s (%d bytes)\n', ...
        mat2str(double(payload_frame)), numel(payload_frame));
 printf(' Frame       : %s\n', fr_enc.layout);
-printf(' Symbols     : %s\n', fr_enc.symbol_string);
+printf(' Symbols     : %s (cekirdek)\n', fr_enc.symbol_string);
+printf(' TX sequence : %s (preamble dahil)\n', fr_enc.tx_symbol_string);
 printf(' CRC-8 (TX)  : 0x%02X\n', fr_enc.crc8);
 
 [y_frame, meta_frame] = tx_modulator(payload_frame, cfg_frame, ...
@@ -292,9 +295,70 @@ if cfg_frame.plot.enabled
 end
 
 % -----------------------------------------------------------------------
-% 7. Uretilen dosyalar
+% 7. Faz 2: preamble senkronizasyonu + rastgele baslangic gecikmesi
 % -----------------------------------------------------------------------
-printf('\n[7] ARTIFACTS\n');
+printf('\n[7] SYNCHRONIZATION / PREAMBLE (Phase 2)\n');
+printf('--------------------------------------------------------------\n');
+
+cfg_sync = cfg_frame;
+cfg_sync.tx.snr_db    = 18;
+cfg_sync.plot.enabled = logical(cfg.plot.enabled);
+[y_sync, meta_sync] = tx_modulator(payload_frame, cfg_sync, ...
+                                   cfg_sync.output.wav_frame_sync);
+
+rand('seed', 24680);
+delay_s = 2.0 * rand();                 % 0-2 s rastgele on gecikme
+nlead   = round(delay_s * cfg_sync.fs);
+randn('seed', 24681);
+lead    = 0.01 * randn(nlead, 1);       % onceki sessizlik / hafif gurultu
+y_delayed = [lead; y_sync];
+
+printf(' Preamble    : %s (Barker-benzeri, %d sembol)\n', ...
+       cfg_sync.frames.preamble_pattern, ...
+       numel(cfg_sync.frames.preamble_pattern));
+printf(' TX symbols  : %s\n', meta_sync.symbols);
+printf(' Random lead : %.3f s (%d samples) onceki sessizlik/gurultu\n', ...
+       delay_s, nlead);
+
+[sym_sync, info_sync] = dsp_frontend(y_delayed, cfg_sync);
+[rpt_sync, trc_sync, json_sync] = dfa_engine(sym_sync, cfg_sync, info_sync, ...
+                                             cfg_sync.output.json_frame_sync);
+
+if isfield(info_sync, 'sync') && info_sync.sync.found
+  printf(' SYNC        : locked at t=%.3f s (lead idle=%d frames)\n', ...
+         info_sync.sync.lock_time, info_sync.sync.lead_idle_frames);
+  printf(' START       : aligned=%d at frame %d (t=%.3f s)\n', ...
+         info_sync.sync.start_aligned, info_sync.sync.start_frame, ...
+         info_sync.sync.start_time);
+else
+  printf(' SYNC        : not locked\n');
+end
+printf(' DFA         : status=%s | integrity=%d | payload=%s | threat=%s\n', ...
+       rpt_sync.status, rpt_sync.integrity_ok, rpt_sync.payload_hex, ...
+       rpt_sync.ids.threat_level);
+if rpt_sync.alarm_count > 0
+  for k = 1:rpt_sync.alarm_count
+    printf('      alarm[%d]: %s\n', k, rpt_sync.alarms{k});
+  end
+end
+printf(' JSON -> %s\n', cfg_sync.output.json_frame_sync);
+
+if cfg_sync.plot.enabled
+  try
+    png_sync = render_report(y_delayed, cfg.fs, cfg_sync, info_sync, ...
+                             trc_sync, rpt_sync, cfg_sync.output.png_frame_sync);
+    printf(' PNG  -> %s\n', png_sync);
+  catch err
+    warning('main_sim:render', ...
+            'Senkronizasyon grafigi uretilemedi: %s', err.message);
+    close all;
+  end
+end
+
+% -----------------------------------------------------------------------
+% 8. Uretilen dosyalar
+% -----------------------------------------------------------------------
+printf('\n[8] ARTIFACTS\n');
 printf('--------------------------------------------------------------\n');
 files = dir(fullfile(cfg.output.dir, '*'));
 for k = 1:numel(files)

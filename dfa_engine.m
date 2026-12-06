@@ -38,9 +38,10 @@ function [report, trace, json_txt] = dfa_engine(symbols, cfg, info, json_path)
   symbols = upper(char(symbols));
 
   % ---------------------------------------------------------------------
-  % Faz 1: payload cerceve modu (gomulu CRC-8 dogrulamasi)
-  %   q_accept oncesinde payload sembolleri tamponlanir, alicida CRC-8
-  %   yeniden hesaplanir ve iletilen CRC sembolleriyle karsilastirilir.
+  % Faz 1 + Faz 2: payload cerceve modu (gomulu CRC-8 + preamble sync)
+  %   Preamble burst dizisi aranir (kayan pencere); kilit alinirsa START
+  %   hemen ardindan hizalanir. q_accept oncesinde payload sembolleri
+  %   tamponlanir, alicida CRC-8 yeniden hesaplanir ve karsilastirilir.
   % ---------------------------------------------------------------------
   if is_frame_mode(cfg)
     [report, trace] = frame_eval(symbols, cfg, info);
@@ -306,8 +307,26 @@ function [report, trace] = frame_eval(symbols, cfg, info)
     tvec = 1:L;
   end
 
-  % 1) Tonlu burst segmentasyonu (idle ile ayrilan kosular = mantiksal sembol)
-  [bursts, bstart, bend] = burst_segment(symbols, idle);
+  % 1) Tonlu burst segmentasyonu + (Faz 2) preamble senkronizasyonu
+  %    detect_preamble, burst segmentasyonunu da dondurur; boylece arama ve
+  %    ayristirma ayni burst eksenini paylasir.
+  sync_info = struct('enabled', false);
+  if isfield(fr, 'sync') && isstruct(fr.sync) && ...
+     field_default(fr.sync, 'enabled', false)
+    sync_info = detect_preamble(symbols, cfg);
+    bursts    = sync_info.bursts;
+    bstart    = sync_info.bstart;
+    bend      = sync_info.bend;
+  else
+    [bursts, bstart, bend] = burst_segment(symbols, idle);
+  end
+
+  % Raporlama icin preamble dizisi (cfg'de tanimliysa; yoksa bos).
+  if isfield(fr, 'preamble_pattern') && ~isempty(fr.preamble_pattern)
+    preamble_pattern = upper(char(fr.preamble_pattern));
+  else
+    preamble_pattern = '';
+  end
 
   P         = fr.payload_bytes * (8 / fr.bits_per_symbol);
   C         = fr.crc_symbols;
@@ -323,12 +342,41 @@ function [report, trace] = frame_eval(symbols, cfg, info)
   received_crc  = NaN;
   computed_crc  = NaN;
 
-  s_idx = find(bursts == start_sym, 1, 'first');
+  % START konumu: preamble kilidi varsa hemen ardindaki START'ta; kilit yoksa
+  % geriye donuk uyum icin ilk START sembolunde.
+  s_idx = [];
+  if sync_info.enabled && sync_info.found
+    if sync_info.start_aligned
+      s_idx = sync_info.start_burst_index;
+    else
+      after = sync_info.preamble_end + 1;
+      if after <= numel(bursts)
+        rel = find(bursts(after:end) == start_sym, 1, 'first');
+        if ~isempty(rel)
+          s_idx = after + rel - 1;
+        end
+      end
+    end
+  else
+    if sync_info.enabled && sync_info.require
+      % Preamble zorunlu: kilitsiz pakette ilk START'a dusme yapma.
+      s_idx = [];
+    else
+      s_idx = find(bursts == start_sym, 1, 'first');
+    end
+  end
   need  = 1 + P + C + 1;   % START + payload + CRC + END
 
   if isempty(bursts)
     status      = 'IDLE';
     reason      = 'no tonal bursts detected (silence or noise only)';
+    final_state = cfg.dfa.initial_state;
+  elseif sync_info.enabled && sync_info.require && ~sync_info.found
+    status      = 'REJECT';
+    reason      = sprintf('preamble %s required but not found', ...
+                          preamble_pattern);
+    alarms{end+1} = sprintf( ...
+        'frame_format_error: missing preamble %s', preamble_pattern);
     final_state = cfg.dfa.initial_state;
   elseif isempty(s_idx)
     status      = 'REJECT';
@@ -473,6 +521,12 @@ function [report, trace] = frame_eval(symbols, cfg, info)
       end
     end
   end
+  % Preamble burst'larini senkronizasyon olarak isaretle (gorsellestirme).
+  if sync_info.enabled && sync_info.found
+    for b = sync_info.match_burst : sync_info.preamble_end
+      actions{bstart(b)} = 'sync';
+    end
+  end
 
   % 3) Gecis listesi (gorsellestirme icin)
   transitions = struct('frame', {}, 'time', {}, 'symbol', {}, ...
@@ -519,8 +573,28 @@ function [report, trace] = frame_eval(symbols, cfg, info)
   dfa_info.accept_state  = cfg.dfa.accept_state;
   dfa_info.terminal      = true;
 
+  % Faz 2: senkronizasyon telemetrisi (preamble kilidi ve START hizasi)
+  sync_report = struct('enabled', logical(sync_info.enabled));
+  if sync_info.enabled
+    sync_report.pattern        = sync_info.pattern;
+    sync_report.require        = logical(sync_info.require);
+    sync_report.found          = logical(sync_info.found);
+    sync_report.locked         = logical(sync_info.locked);
+    sync_report.start_aligned  = logical(sync_info.start_aligned);
+    sync_report.match_burst    = sync_info.match_burst;
+    sync_report.lock_frame     = sync_info.lock_frame;
+    sync_report.start_frame    = sync_info.start_frame;
+    sync_report.matched_frames = sync_info.matched_frames;
+    if sync_info.found && have_times
+      sync_report.lock_time = tvec(max(sync_info.lock_frame, 1));
+      if ~isempty(sync_info.start_frame)
+        sync_report.start_time = tvec(max(sync_info.start_frame, 1));
+      end
+    end
+  end
+
   report = struct();
-  report.protocol       = 'ACOUSTIC-DFA-FRAME/1.0';
+  report.protocol       = 'ACOUSTIC-DFA-FRAME/1.1';
   if isfield(cfg, 'version')
     report.engine_version = cfg.version;
   end
@@ -532,8 +606,13 @@ function [report, trace] = frame_eval(symbols, cfg, info)
   report.structural_ok  = logical(structural_ok);
   report.final_state    = names{final_state};
   report.final_state_id = final_state;
-  report.expected_sequence = sprintf('%c+PAYLOAD(%d)+CRC(%d)+%c', ...
-                                    start_sym, P, C, end_sym);
+  if ~isempty(preamble_pattern)
+    report.expected_sequence = sprintf('%s+%c+PAYLOAD(%d)+CRC(%d)+%c', ...
+        preamble_pattern, start_sym, P, C, end_sym);
+  else
+    report.expected_sequence = sprintf('%c+PAYLOAD(%d)+CRC(%d)+%c', ...
+        start_sym, P, C, end_sym);
+  end
   report.observed_sequence = bursts;
   report.burst_count       = numel(bursts);
   report.frame_symbols     = symbols;
@@ -547,6 +626,7 @@ function [report, trace] = frame_eval(symbols, cfg, info)
   report.frame             = struct('layout', frame_layout(fr, P, C), ...
                                     'start_symbol', start_sym, ...
                                     'end_symbol', end_sym, ...
+                                    'preamble_pattern', preamble_pattern, ...
                                     'n_payload_symbols', P, ...
                                     'n_crc_symbols', C, ...
                                     'payload_bytes', fr.payload_bytes);
@@ -554,6 +634,7 @@ function [report, trace] = frame_eval(symbols, cfg, info)
   report.alarms            = alarms;
   report.decision_reason   = reason;
   report.ids               = ids;
+  report.sync              = sync_report;
   report.dfa_info          = dfa_info;
 
   if isfield(info, 'detection')
@@ -591,30 +672,12 @@ function [report, trace] = frame_eval(symbols, cfg, info)
   trace.raw_sequence       = symbols;
 end
 
-function [bursts, bstart, bend] = burst_segment(symbols, idle)
-% BURST_SEGMENT - idle ile ayrilmis ayni-sembol kosularini tek sembole indirger.
-%
-%   Ayni mantiksal sembol guard sessizligiyle ayrildigi icin, payload'da
-%   ardisik ayni nibble'lar (ornek 'DD') kaybolmaz: iki ayri burst olur.
-  L = numel(symbols);
-  bursts = '';
-  bstart = [];
-  bend   = [];
-  i = 1;
-  while i <= L
-    if symbols(i) == idle
-      i = i + 1;
-      continue;
-    end
-    s = symbols(i);
-    j = i;
-    while (j + 1) <= L && symbols(j+1) == s && symbols(j+1) ~= idle
-      j = j + 1;
-    end
-    bursts(end+1) = s;     %#ok<AGROW>
-    bstart(end+1) = i;     %#ok<AGROW>
-    bend(end+1)   = j;     %#ok<AGROW>
-    i = j + 1;
+function value = field_default(s, name, default)
+% FIELD_DEFAULT - Eksik/bos alanlarda guvenli varsayilan okuma.
+  if isstruct(s) && isfield(s, name) && ~isempty(s.(name))
+    value = s.(name);
+  else
+    value = default;
   end
 end
 
@@ -663,9 +726,15 @@ function hex = bytes_to_hex(bytes)
 end
 
 function s = frame_layout(fr, P, C)
-% FRAME_LAYOUT - Insan-okur cerceve tanimi.
-  s = sprintf('[%c] + PAYLOAD(%d sembol) + CRC8(%d sembol) + [%c]', ...
-              fr.start_symbol, P, C, fr.end_symbol);
+% FRAME_LAYOUT - Insan-okur cerceve tanimi (preamble varsa dahil edilir).
+  if isfield(fr, 'preamble_pattern') && ~isempty(fr.preamble_pattern)
+    s = sprintf('[%s] + [%c] + PAYLOAD(%d sembol) + CRC8(%d sembol) + [%c]', ...
+                upper(char(fr.preamble_pattern)), fr.start_symbol, P, C, ...
+                fr.end_symbol);
+  else
+    s = sprintf('[%c] + PAYLOAD(%d sembol) + CRC8(%d sembol) + [%c]', ...
+                fr.start_symbol, P, C, fr.end_symbol);
+  end
 end
 
 function write_json(json_path, json_txt)

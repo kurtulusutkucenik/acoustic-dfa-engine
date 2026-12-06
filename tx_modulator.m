@@ -20,10 +20,12 @@ function [y, meta] = tx_modulator(symbols, cfg, wav_path)
 %   gore tanimlanir; boylece SNR farkli mesaj uzunluklarinda tutarli olur.
 %   Tepe siniri asilirsa sinyal ve gurultu birlikte olceklenir (SNR korunur).
 %
-%   Cerceve modu (Faz 1): verilen payload frame_encode ile
-%   [START] + [PAYLOAD] + [CRC8] + [END] sembol dizisine kodlanir, sonra
-%   bu dizinin tonlari uretilir. CRC-8 hava boslugundan tasinan gercek
-%   veri uzerinden hesaplandigi icin alici tarafinda butunluk dogrulanabilir.
+%   Cerceve modu (Faz 1 + Faz 2): verilen payload frame_encode ile
+%   [PREAMBLE] + [START] + [PAYLOAD] + [CRC8] + [END] sembol dizisine
+%   kodlanir, sonra bu dizinin tonlari uretilir. CRC-8 hava boslugundan
+%   tasinan gercek veri uzerinden hesaplandigi icin alici tarafinda
+%   butunluk dogrulanabilir; preamble ise rastgele baslangic gecikmesine
+%   karsi senkronizasyon saglar.
 
   if nargin < 3
     wav_path = '';
@@ -31,9 +33,13 @@ function [y, meta] = tx_modulator(symbols, cfg, wav_path)
 
   frame = [];
   if is_frame_mode(cfg)
-    % Ilk arguman ham payload; coding + CRC burada yapilir.
-    frame   = frame_encode(symbols, cfg);
-    symbols = frame.symbol_string;
+    % Ilk arguman ham payload; coding + CRC + preamble burada yapilir.
+    frame = frame_encode(symbols, cfg);
+    if isfield(frame, 'tx_symbol_string') && ~isempty(frame.tx_symbol_string)
+      symbols = frame.tx_symbol_string;
+    else
+      symbols = frame.symbol_string;
+    end
     symbols = upper(char(symbols));
     symbols = symbols(~isspace(symbols));
   else

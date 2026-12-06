@@ -7,6 +7,7 @@ function cfg = config(profile, sequence, mode)
 %   cfg = config('audible', 'SAE')   -> farkli bir kabul dizisi
 %   cfg = config('audible', '', 'frame')
 %       -> Faz 1 payload cerceve modu: 16-ary veri alfabesi + gomulu CRC-8
+%          Faz 2: basa [P Q P] preamble + kayan pencere senkronizasyonu
 %
 %   Tum moduller (tx_modulator, dsp_frontend, dfa_engine, main_sim) ayni
 %   cfg yapisini kullanir. Profil secildikten sonra alanlar elle de
@@ -14,9 +15,9 @@ function cfg = config(profile, sequence, mode)
 %   olmalidir.
 %
 %   mode = 'frame' (veya 'payload') secildiginde cfg.frames.enabled=true olur,
-%   fiziksel alfabe 18 tona genisletilir (START + 16 veri + END) ve DFA
-%   lineer bir payload/CRC zincirine donusur. Varsayilan (bos) modda eski
-%   komut protokolu (SABE) davranisi aynen korunur.
+%   fiziksel alfabe 20 tona genisletilir ([P Q] preamble + START + 16 veri
+%   + END) ve DFA lineer bir payload/CRC zincirine donusur. Varsayilan (bos)
+%   modda eski komut protokolu (SABE) davranisi aynen korunur.
 %
 %   Not: Bu proje yalnizca yetkili laboratuvar / egitim ortamlarinda
 %   akustik kanal analizi icin tasarlanmistir.
@@ -36,7 +37,7 @@ function cfg = config(profile, sequence, mode)
   % 1. Temel proje ve ornekleme bilgileri
   % ---------------------------------------------------------------------
   cfg.project = 'acoustic-dfa-engine';
-  cfg.version = '1.2.0';
+  cfg.version = '1.3.0';
   cfg.fs      = 44100;          % Ornekleme frekansi [Hz]
 
   % Analiz penceresi: fs / 30 = 1470 ornek -> 30 Hz FFT bin araligi.
@@ -220,10 +221,14 @@ function cfg = config(profile, sequence, mode)
   cfg.output.json_channel     = fullfile(cfg.output.dir, 'dfa_report_channel.json');
   cfg.output.png_report       = fullfile(cfg.output.dir, 'simulation_report.png');
 
-  % Faz 1: payload cercevesi ciktilari
+  % Faz 1/2: payload cercevesi + preamble senkronizasyonu ciktilari
   cfg.output.wav_frame        = fullfile(cfg.output.dir, 'tx_frame.wav');
   cfg.output.json_frame       = fullfile(cfg.output.dir, 'dfa_report_frame.json');
   cfg.output.json_frame_tamper= fullfile(cfg.output.dir, 'dfa_report_frame_tamper.json');
+  cfg.output.wav_frame_sync   = fullfile(cfg.output.dir, 'tx_frame_sync.wav');
+  cfg.output.json_frame_sync  = fullfile(cfg.output.dir, 'dfa_report_frame_sync.json');
+  cfg.output.png_frame        = fullfile(cfg.output.dir, 'frame_report.png');
+  cfg.output.png_frame_sync   = fullfile(cfg.output.dir, 'frame_sync_report.png');
 
   cfg.plot.enabled     = true;
   cfg.plot.toolkit     = 'gnuplot'; % Basliksiz (headless) PNG icin guvenli
@@ -255,6 +260,7 @@ function cfg = config(profile, sequence, mode)
   % ---------------------------------------------------------------------
   % 16-ary (nibble) veri alfabesi + ayri START/END kontrol tonlari.
   % Cerceve: [START] + [PAYLOAD (2N veri sembolu)] + [CRC8 (2 sembol)] + [END]
+  % Faz 2: cercevenin basina Barker-benzeri [P Q P] preamble dizisi eklenir.
   frames = struct();
   frames.enabled         = frame_mode;
   frames.payload_bytes   = 4;                    % sabit payload uzunlugu (bayt)
@@ -265,24 +271,43 @@ function cfg = config(profile, sequence, mode)
   frames.end_symbol      = 'Z';                  % kontrol tonu (veri degil)
   frames.data_symbols    = '0123456789ABCDEF';   % 16 veri sembolu (nibble)
 
-  % 18 ton: START + 16 veri + END. Profil bandina gore yerlestirilir.
+  % Faz 2: senkronizasyon preamble'i (Barker-benzeri, simetrik 'PQP').
+  frames.preamble_symbols = 'PQ';
+  frames.preamble_pattern = 'PQP';
+
+  % Fiziksel alfabe: [P Q] + S + 16 veri + Z  (toplam 20 ton).
+  frames.alphabet = [frames.preamble_symbols, frames.start_symbol, ...
+                     frames.data_symbols, frames.end_symbol];
+
+  if numel(unique(frames.preamble_symbols)) ~= numel(frames.preamble_symbols) || ...
+     any(ismember(frames.preamble_symbols, ...
+         [frames.start_symbol, frames.data_symbols, frames.end_symbol]))
+    error('config:frames', ...
+          'Preamble sembolleri diger sembollerle cakismamali.');
+  end
+
+  % 20 ton: 2 preamble + START + 16 veri + END. Profil bandina gore.
   switch cfg.profile
     case 'ultrasonic'
       f_base    = 17600;
       f_spacing = 100;
-      f_band    = [17500, 19400];
     otherwise
       f_base    = 1000;
       f_spacing = 100;
-      f_band    = [900, 2800];
   end
-  frames.freqs    = f_base + f_spacing * (0:17);
-  frames.band     = f_band;
-  frames.alphabet = [frames.start_symbol, frames.data_symbols, frames.end_symbol];
+  n_tones      = numel(frames.alphabet);
+  frames.freqs = f_base + f_spacing * (0:n_tones-1);
+  frames.band  = [f_base - f_spacing, frames.freqs(end) + f_spacing];
+
+  % Faz 2: kayan pencere senkronizasyon ayarlari.
+  frames.sync.enabled      = true;   % preamble'i ara ve START'i hizala
+  frames.sync.require      = false;  % preamble yoksa ilk START'a dus (uyum)
+  frames.sync.max_lead_sec = 2.0;    % tolere edilen 0-2 s rastgele on gecikme
 
   if numel(frames.alphabet) ~= numel(frames.freqs)
     error('config:frames', 'Cerceve alfabesi ve frekans sayisi esit degil.');
   end
+
   if max(frames.freqs) >= cfg.fs / 2
     error('config:frames', 'Cerceve frekanslarindan biri Nyquist sinirini asiyor.');
   end
@@ -294,12 +319,12 @@ function cfg = config(profile, sequence, mode)
 
   if frame_mode
     % Fiziksel katman alfabesini/bandini cerceveye gore degistir; boylece
-    % dsp_frontend ve tx_modulator degismeden 18 tonu demodule edebilir.
+    % dsp_frontend ve tx_modulator degismeden 20 tonu demodule edebilir.
     cfg.symbols = cfg.frames.alphabet;
     cfg.freqs   = cfg.frames.freqs;
     cfg.band    = cfg.frames.band;
 
-    % 18 tonlu kumede tepe guc payi kucuk oldugu icin esikler esnetilir.
+    % 20 tonlu kumede tepe guc payi kucuk oldugu icin esikler esnetilir.
     % Adaptif taban, dar ton kumesinde bos bin bulamadigindan kapatilir.
     cfg.rx.min_prominence_db = 8.0;
     cfg.rx.min_peak_fraction = 0.30;
@@ -339,8 +364,9 @@ function cfg = config(profile, sequence, mode)
 
     cfg.protocol.sequence    = '';
     cfg.protocol.description = sprintf( ...
-        'Cerceve protokolu: [%c] + PAYLOAD(%d sembol) + CRC8(%d sembol) + [%c]', ...
-        cfg.frames.start_symbol, P, C, cfg.frames.end_symbol);
+        'Cerceve protokolu: [%s] + [%c] + PAYLOAD(%d sembol) + CRC8(%d sembol) + [%c]', ...
+        cfg.frames.preamble_pattern, cfg.frames.start_symbol, P, C, ...
+        cfg.frames.end_symbol);
   else
     cfg.dfa.mode = 'command';
   end

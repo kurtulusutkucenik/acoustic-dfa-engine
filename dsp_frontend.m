@@ -14,6 +14,8 @@ function [symbols, info] = dsp_frontend(signal_in, cfg)
 %     4) Hedef frekanslarda Goertzel (veya FFT bin) gucu; +/- frekans arama
 %     5) Tepeden diger tonlara oran + tepe guc payi + gurultu tabani ile ton
 %     6) 3 cercevelik majority filtresi ve minimum dwell suresi
+%     7) (Faz 2) Cerceve modunda preamble'i kayan pencere ile arar; kilit
+%        zamani ve START cercevesini info.sync altinda dondurur
 %
 %   Not: Goertzel, signal paketinde bulunmadigi icin lib/goertzel_power.m
 %   icinde IIR 'filter' yinelemesiyle vektorel olarak uygulanir.
@@ -246,6 +248,26 @@ function [symbols, info] = dsp_frontend(signal_in, cfg)
   info.symbols_frame   = symbols_frame;  % filtre oncesi
   info.symbols         = symbols;        % nihai cerceve sembolleri
   info.detection       = detection;
+
+  % ---------------------------------------------------------------------
+  % 8. Faz 2: kayan pencere preamble senkronizasyonu (cerceve modu)
+  %    Preamble burst dizisi aranir; kilit alinirsa START cercevesi ve
+  %    kilit zamani info.sync altinda raporlanir. Boylece alici sabit bir
+  %    baslangic noktasi varsaymaz.
+  % ---------------------------------------------------------------------
+  if is_frame_mode(cfg) && isfield(cfg.frames, 'sync') && ...
+     isstruct(cfg.frames.sync) && ...
+     field_default(cfg.frames.sync, 'enabled', false)
+    sync = detect_preamble(symbols, cfg);
+    if sync.found
+      sync.lock_time = frame_times(max(sync.lock_frame, 1));
+      if ~isempty(sync.start_frame)
+        sync.start_time = frame_times(max(sync.start_frame, 1));
+      end
+      sync.lead_idle_frames = max(sync.lock_frame - 1, 0);
+    end
+    info.sync = sync;
+  end
 end
 
 % =======================================================================
