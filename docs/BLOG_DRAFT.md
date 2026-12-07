@@ -1,30 +1,31 @@
-# Hava Boşluklu Sistemlerde Akustik Gizli Kanalı DFA ile Doğrulamak
+# Validating Acoustic Covert Channels in Air-Gapped Systems with a DFA
 
-> **Makale taslağı — acoustic-dfa-engine v1.6.0**
+> **Article draft — acoustic-dfa-engine v1.6.0**
 >
-> Bu yazı, hoparlör ve mikrofon arasındaki akustik kanalı bir araştırma
-> laboratuvarında modelleyen, alıcı tarafında deterministik sonlu otomata
-> (DFA) ile protokol doğrulaması yapan açık kaynak bir projeyi anlatır.
-> Çalışma yalnızca kendi cihazlarımızda, yetkili laboratuvar ve eğitim
-> ortamlarında yürütülmüştür. Üçüncü kişilere ait sistemlerde gizli veri
-> taşımak veya izinsiz sinyal enjekte etmek yasal ve etik değildir.
+> This article describes an open-source project that models the acoustic
+> channel between a speaker and a microphone in a research laboratory and
+> performs protocol validation on the receiver side with a deterministic
+> finite automaton (DFA). The work was conducted only on our own devices and
+> in authorized laboratory and educational environments. Carrying covert data
+> over third-party systems or injecting unauthorized signals is neither legal
+> nor ethical.
 
-Hava boşluğu (air gap), bir sistemin fiziksel olarak ayrı tutulduğu anlamına
-gelir; ancak bu, çevresinde sinyal üretmediği veya algılamadığı anlamına
-gelmez. Hoparlör, mikrofon, fan, güç kaynağı ve hatta titreşen bir masa bile
-akustik bir kanalın parçası olabilir. Savunma tarafında sorulması gereken soru
-şudur: **Ortamda kasıtlı bir akustik veri taşıma girişimi varsa bunu nasıl
-görünür, ölçülebilir ve sınıflandırılabilir hale getirebiliriz?**
+An air gap means that a system is physically isolated; it does not mean that
+the system neither emits nor senses signals. A speaker, a microphone, a fan, a
+power supply, or even a vibrating desk can be part of an acoustic channel. The
+question the defense side must ask is: **If an intentional acoustic data
+transfer is present, how can we make it visible, measurable, and classifiable?**
 
-`acoustic-dfa-engine`, bu soruya uçtan uca bir laboratuvar hattıyla yaklaşıyor:
-MFSK tabanlı bir verici, gerçekçi bir akustik kanal modeli, Goertzel/FFT DSP ön
-ucu, DFA protokol motoru, CRC-8 + HMAC-SHA-256 doğrulaması, anti-replay
-penceresi ve JSON/JSONL telemetrisi. Proje GNU Octave 8.4+ ile çalışıyor;
-harici kapalı kutu bir kriptografi veya DSP kütüphanesi kullanmıyor.
+`acoustic-dfa-engine` approaches this question with an end-to-end laboratory
+pipeline: an MFSK-based transmitter, a realistic acoustic channel model, a
+Goertzel/FFT DSP front end, a DFA protocol engine, CRC-8 + HMAC-SHA-256
+validation, an anti-replay window, and JSON/JSONL telemetry. The project runs
+on GNU Octave 8.4+ and does not use external or closed-source cryptography or
+DSP libraries.
 
-## Sistem bir bakışta
+## System at a glance
 
-Sinyal hattı dört ana katmandan oluşuyor:
+The signal path consists of four main layers:
 
 ```text
 tx_modulator
@@ -42,44 +43,44 @@ dfa_engine
 JSON raporu / PNG / JSONL stream
 ```
 
-Temel fikir şu: alıcı yalnızca “sinyal var mı?” diye bakmıyor. Sinyalin
-**hangi frekans sembollerini hangi sırada** taşıdığını çıkarıyor, bu diziyi
-sonlu bir otomata ile protokol açısından doğruluyor ve ardından taşıma
-bütünlüğü ile kaynak kimliğini kontrol ediyor. Böylece “gürültü”, “rastgele
-ton”, “yanlış protokol” ve “yetkisiz ama geçerli görünen paket” birbirinden
-ayrılabiliyor.
+The core idea is that the receiver does not merely ask, “Is a signal present?”
+It extracts **which frequency symbols are carried in which order**, validates
+that sequence as a protocol with a finite automaton, and then checks transport
+integrity and source identity. This makes it possible to distinguish “noise,”
+“random tones,” “wrong protocol,” and an “unauthorized but apparently valid
+packet.”
 
-## Fiziksel katman: iki profil, aynı DSP hattı
+## Physical layer: two profiles, one DSP pipeline
 
-Projede aynı protokol iki farklı frekans planıyla çalıştırılıyor:
+The same protocol runs with two different frequency plans:
 
-| Parametre | Duyulabilir profil | Ultrasonik profil |
+| Parameter | Audible profile | Ultrasonic profile |
 |---|---|---|
-| Sembol frekansları (S/A/B/E) | 1.20 / 1.50 / 1.80 / 2.10 kHz | 18.00 / 18.30 / 18.60 / 18.90 kHz |
-| Örnekleme | 44.1 kHz | 44.1 kHz |
-| Sembol süresi | 90 ms | 90 ms |
+| Symbol frequencies (S/A/B/E) | 1.20 / 1.50 / 1.80 / 2.10 kHz | 18.00 / 18.30 / 18.60 / 18.90 kHz |
+| Sampling | 44.1 kHz | 44.1 kHz |
+| Symbol duration | 90 ms | 90 ms |
 | Guard silence | 80 ms | 80 ms |
-| Analiz penceresi | 1470 örnek / 33.3 ms | 1470 örnek / 33.3 ms |
-| Hop | 490 örnek / 11.1 ms | 490 örnek / 11.1 ms |
-| Varsayılan SNR | 8 dB AWGN | 8 dB AWGN |
+| Analysis window | 1470 samples / 33.3 ms | 1470 samples / 33.3 ms |
+| Hop | 490 samples / 11.1 ms | 490 samples / 11.1 ms |
+| Default SNR | 8 dB AWGN | 8 dB AWGN |
 
-1470 örneklik pencere, 44.1 kHz’de 30 Hz’lik bin aralığı veriyor. 300 Hz
-aralıklı tonlar Hamming ana lobundan rahatça ayrılıyor. Guard süresinin analiz
-penceresinden büyük tutulması, sembol geçişlerinde aynı çerçevenin iki komşu
-tonu birlikte görmesini engelliyor. Her tonun kenarına 5 ms raised-cosine rampa
-uygulanıyor; böylece klik ve spektral sızıntı azalıyor.
+The 1470-sample window provides 30 Hz bin spacing at 44.1 kHz. Tones spaced
+300 Hz apart are comfortably separated by the Hamming main lobe. Keeping the
+guard interval longer than the analysis window prevents a frame from observing
+two adjacent tones during symbol transitions. A 5 ms raised-cosine ramp is
+applied to each tone edge, reducing clicks and spectral leakage.
 
-Alıcı tarafında Goertzel bankası her hedef frekansın ±20 Hz çevresini 10 Hz
-adımlarla tarıyor. Bu, osilatör uyumsuzluğunu ve hafif Doppler kaymasını tolere
-ediyor. Alternatif olarak `cfg.rx.method = 'fft'` ile aynı karar mantığı FFT
-binleri üzerinden çalıştırılabiliyor. Ton kararı yalnızca mutlak bir eşiğe
-değil; `prominence_db`, `peak_fraction` ve uyarlanabilir gürültü tabanına dayalı
-`tonal_snr_db` metriklerinin birleşimine bakıyor.
+On the receiver side, the Goertzel bank scans ±20 Hz around each target
+frequency in 10 Hz steps. This tolerates oscillator mismatch and slight Doppler
+shift. Alternatively, the same decision logic can run over FFT bins with
+`cfg.rx.method = 'fft'`. Tone decisions do not rely on an absolute threshold
+alone; they combine `prominence_db`, `peak_fraction`, and `tonal_snr_db`, which
+is based on an adaptive noise floor.
 
-## DFA: “Sinyal var” ile “protokol doğru” arasındaki fark
+## DFA: the difference between “a signal exists” and “the protocol is correct”
 
-DFA’nın alfabesi `{S, A, B, E}` ve sessizlik sembolü `N`. Kabul edilen tek
-dizi `S A B E`. Durum kümesi:
+The DFA alphabet is `{S, A, B, E}`, and the silence symbol is `N`. The only
+accepted sequence is `S A B E`. The state set is:
 
 ```text
 Q = {q0_idle, q1_after_S, q2_after_A, q3_after_B, q_accept}
@@ -93,143 +94,146 @@ Q = {q0_idle, q1_after_S, q2_after_A, q3_after_B, q_accept}
                 geçersiz sembol: q0'a dön + alarm
 ```
 
-DFA’nın tek başına bir sınıflandırıcıdan farkı, **zaman içindeki geçişleri**
-modellemesi. Ardışık aynı tonlar debounce ediliyor; `N` sembolü bu hafızayı
-silmiyor, böylece tonlar arasındaki guard boşlukları protokolü bozmuyor.
-`min_dwell_frames = 4` altındaki kısa ton koşulları DSP tarafında eleniyor.
-`q_accept` sonrasında farklı bir sembol gelirse protokol ihlali sayılıyor ve
-alarm üretiliyor. Sonuç deterministik: aynı sembol dizisi ve aynı `cfg`, zaman
-damgası dışında her zaman aynı durum/alarm çıktısını veriyor.
+What distinguishes the DFA from a standalone classifier is that it models
+**transitions over time**. Consecutive identical tones are debounced; the `N`
+symbol does not clear this memory, so guard gaps between tones do not break the
+protocol. Short tone runs below `min_dwell_frames = 4` are discarded by the DSP
+side. If a different symbol arrives after `q_accept`, the event is treated as a
+protocol violation and an alarm is raised. The result is deterministic: the
+same symbol sequence and the same `cfg` always produce the same state/alarm
+output, apart from the timestamp.
 
-## v1.6.0: bütünlük, kimlik doğrulama ve anti-replay
+## v1.6.0: integrity, authentication, and anti-replay
 
-İlk sürümlerde CRC-8 yalnızca gözlenen dizinin parmak iziydi. v1.6.0 ile
-çerçeve gerçek bir taşıma birimine dönüştü:
+In the early versions, CRC-8 was only a fingerprint of the observed sequence.
+With v1.6.0, the frame became a real transport unit:
 
 ```text
 [PQP] + [S] + [SEQ_NUM: 2 sembol] + [PAYLOAD: 2N sembol]
       + [MAC_TAG: 2M sembol] + [CRC8: 2 sembol] + [Z]
 ```
 
-- `SEQ_NUM` 1 bayttır ve 2 nibble sembolüyle taşınır.
-- `MAC_TAG`, `HMAC-SHA256(PSK, SEQ_NUM || PAYLOAD)` çıktısının ilk
-  `cfg.frames.mac_bytes` baytıdır. Varsayılan 2 bayt, yani 4 semboldür.
-- `CRC8`, `SEQ_NUM || PAYLOAD || MAC_TAG` gövdesi üzerinden hesaplanır.
-- Alıcı sırası **CRC-8 → HMAC → anti-replay**’dir. CRC hatası
-  `integrity_error`, HMAC hatası `auth_failed`, aynı/eski `SEQ_NUM`
-  `replay_attack` alarmı üretir.
+- `SEQ_NUM` is 1 byte and is carried by 2 nibble symbols.
+- `MAC_TAG` is the first `cfg.frames.mac_bytes` bytes of
+  `HMAC-SHA256(PSK, SEQ_NUM || PAYLOAD)`. The default is 2 bytes, i.e. 4
+  symbols.
+- `CRC8` is computed over the `SEQ_NUM || PAYLOAD || MAC_TAG` body.
+- The receiver order is **CRC-8 → HMAC → anti-replay**. A CRC failure raises
+  `integrity_error`, an HMAC failure raises `auth_failed`, and a duplicate or
+  stale `SEQ_NUM` raises `replay_attack`.
 
-Buradaki MAC kırpılmıştır; 16 bitlik bir etiket, eğitim ve gözlem amaçlı bu
-prototipte yanlış anahtarı ve sembol bozulmasını görünür kılmak için yeterlidir,
-ancak üretim sınıfı bir kimlik doğrulama mekanizması değildir. Gerçek bir sistemde
-daha uzun MAC, anahtar yönetimi ve replay penceresinin kalıcı depolanması gerekir.
+The MAC here is truncated; a 16-bit tag is sufficient for this training and
+observation prototype to expose wrong keys and symbol corruption, but it is not
+a production-grade authentication mechanism. A real system requires a longer
+MAC, key management, and persistent storage of the replay window.
 
-Anti-replay tarafında her kabul edilen `SEQ_NUM` alıcı oturumunda saklanıyor.
-1 baytlık sayaç için mod 256 ileri farkı kullanılıyor; varsayılan
-`anti_replay_window = 64`. Aynı veya pencerenin dışında kalmış eski bir sıra
-numarası reddediliyor. Böylece aynı geçerli paketin tekrar oynatılması
-`replay_attack` olarak sınıflandırılıyor.
+On the anti-replay side, every accepted `SEQ_NUM` is stored in the receiver
+session. A modulo-256 forward difference is used for the 1-byte counter; the
+default `anti_replay_window = 64`. A duplicate sequence number, or a stale one
+outside the window, is rejected. Replaying the same valid packet is therefore
+classified as `replay_attack`.
 
-Tehdit sınıflandırması da bu katmanlarla birlikte genişledi:
-`clear`, `authorized`, `unauthorized`, `suspicious` ve `tampered`. Loopback
-tarafında ayrıca düşük seviyeli kayıt (`low_level`) ve doygun kayıt
-(`saturated`, `mixed`) sağlık kontrolleri bulunuyor.
+Threat classification expanded alongside these layers: `clear`, `authorized`,
+`unauthorized`, `suspicious`, and `tampered`. The loopback side also includes
+capture-health checks for low-level recordings (`low_level`) and saturated
+recordings (`saturated`, `mixed`).
 
-## Görsel 1: duyulabilir spektrogram ve DFA geçişi
+## Figure 1: audible spectrogram and DFA transition
 
-![Duyulabilir akustik kanal: zaman sinyali, spektrogram ve DFA durum izi](https://raw.githubusercontent.com/kurtulusutkucenik/acoustic-dfa-engine/main/docs/images/audible-spectrogram-dfa.png)
+![Audible acoustic channel: time signal, spectrogram, and DFA state trace](https://raw.githubusercontent.com/kurtulusutkucenik/acoustic-dfa-engine/main/docs/images/audible-spectrogram-dfa.png)
 
-*Şekil 1 — Duyulabilir profil (S/A/B/E = 1.20/1.50/1.80/2.10 kHz). Üst panel
-gürültülü zaman sinyalini, orta panel STFT spektrogramını ve hedef tonları,
-alt panel ise DFA durum izini gösteriyor. Yeşil `o`, `q_accept` durumuna geçişi
-işaretliyor; rapor `status=ACCEPT`, `observed=SABE`, `alarms=0`.*
+*Figure 1 — Audible profile (S/A/B/E = 1.20/1.50/1.80/2.10 kHz). The top panel
+shows the noisy time-domain signal, the middle panel shows the STFT spectrogram
+and target tones, and the bottom panel shows the DFA state trace. A green `o`
+marks the transition to `q_accept`; the report shows `status=ACCEPT`,
+`observed=SABE`, `alarms=0`.*
 
-Grafik, projenin neden yalnızca bir spektrogram aracı olmadığını da özetliyor:
-Orta panelde dört ayrı ton bloğu net biçimde görülüyor, alt panelde ise bu
-blokların sırası `q0 → q1 → q2 → q3 → q_accept` olarak ilerliyor. Gürültü
-içinde tek tek tonlar görünse bile DFA, sıra ve süre kurallarına uymayan
-sembolleri kabul etmiyor.
+The figure also summarizes why the project is more than a spectrogram tool:
+the middle panel clearly shows four distinct tone blocks, while the bottom
+panel shows their order advancing as `q0 → q1 → q2 → q3 → q_accept`. Even if
+individual tones are visible in the noise, the DFA does not accept symbols that
+violate the sequence and duration rules.
 
-## Görsel 2: ultrasonik simülasyon raporu
+## Figure 2: ultrasonic simulation report
 
-![Ultrasonik akustik kanal: zaman sinyali, spektrogram ve DFA durum izi](https://raw.githubusercontent.com/kurtulusutkucenik/acoustic-dfa-engine/main/docs/images/ultrasonic-simulation-report.png)
+![Ultrasonic acoustic channel: time signal, spectrogram, and DFA state trace](https://raw.githubusercontent.com/kurtulusutkucenik/acoustic-dfa-engine/main/docs/images/ultrasonic-simulation-report.png)
 
-*Şekil 2 — Aynı protokolün ultrasonik profil karşılığı (S/A/B/E =
-18.00/18.30/18.60/18.90 kHz). Spektrogramın dikey ekseni 17.5–19.5 kHz
-aralığına yakınlaştırılmış; DFA izi yine `SABE` dizisini `ACCEPT` ile
-tamamlıyor.*
+*Figure 2 — Ultrasonic counterpart of the same protocol (S/A/B/E =
+18.00/18.30/18.60/18.90 kHz). The vertical axis of the spectrogram is zoomed to
+approximately 17.5–19.5 kHz; the DFA trace again completes the `SABE` sequence
+with `ACCEPT`.*
 
-Ultrasonik profil, aynı DSP ve DFA hattının frekans planı değiştirilerek
-yeniden kullanılabildiğini gösteriyor. Dedektör tarafında bu, tek bir algoritma
-ailesinin farklı bantlara uyarlanabileceği anlamına geliyor. Ancak gerçek
-donanımda mikrofonun ve hoparlörün ultrasonik banttaki frekans yanıtı, odanın
-yankı süresi ve örnekleme zinciri ayrıca doğrulanmalıdır; simülasyon bunun
-yerine geçmez.
+The ultrasonic profile demonstrates that the same DSP and DFA pipeline can be
+reused by changing the frequency plan. For a detector, this means that a single
+algorithm family can be adapted to different bands. On real hardware, however,
+the microphone and speaker frequency response in the ultrasonic band, the room
+reverberation time, and the sampling chain must be validated separately;
+simulation is not a substitute for that validation.
 
-## Monte Carlo: eşik değil, olasılık dağılımı
+## Monte Carlo: not a threshold, but a probability distribution
 
-Tek bir “ACCEPT” sonucu, bir dedektörün güvenilirliğini kanıtlamaz. Projede
-`analysis/run_analysis.m`, her SNR noktasında çok sayıda geçerli iletim ve
-yalnızca gürültü denemesi çalıştırıyor. Aynı tohum tabanı kullanıldığı için
-deney tekrarlanabilir. Faz 3’ten itibaren aynı SNR ızgarası; frekans kayması,
-saat hatası, yankı, gecikme ve jitter içeren ikinci bir kanal geçişiyle de
-koşuluyor.
+A single `ACCEPT` result does not prove that a detector is reliable. In this
+project, `analysis/run_analysis.m` runs many valid transmissions and noise-only
+trials at each SNR point. The experiment is reproducible because all runs use
+the same seed base. Starting with Phase 3, the same SNR grid is also run
+through a second channel pass that includes frequency offset, clock error,
+echo, delay, and jitter.
 
-![Monte Carlo IDS/DFA tespit ve kabul olasılıkları](https://raw.githubusercontent.com/kurtulusutkucenik/acoustic-dfa-engine/main/docs/images/monte-carlo-detection.png)
+![Monte Carlo IDS/DFA detection and acceptance probabilities](https://raw.githubusercontent.com/kurtulusutkucenik/acoustic-dfa-engine/main/docs/images/monte-carlo-detection.png)
 
-*Şekil 3 — Duyulabilir profilde IDS/DFA Monte Carlo analizi. Mavi çizgi AWGN
-altında tespit olasılığını, yeşil kareler AWGN altında DFA kabul olasılığını,
-mor elmaslar bozuk kanal altında kabul olasılığını, kırmızı `x` işaretleri ise
-yalnızca gürültü denemelerindeki yanlış alarm oranlarını gösteriyor.*
+*Figure 3 — IDS/DFA Monte Carlo analysis for the audible profile. The blue line
+shows detection probability under AWGN, green squares show DFA acceptance under
+AWGN, purple diamonds show acceptance under the impaired channel, and red `x`
+markers show false-alarm rates from noise-only trials.*
 
-Güncel çalıştırmanın özeti (16 sinyal + 48 gürültü denemesi/SNR; kanal geçişi
-8 sinyal + 24 gürültü; tohum `20240501`):
+Summary of the current run (16 signal + 48 noise trials per SNR; channel pass 8
+signal + 24 noise trials; seed `20240501`):
 
-| SNR (dB) | P(detect) | P(accept, AWGN) | P(accept, kanal) | P(FA-IDS) | P(FA-DFA) |
+| SNR (dB) | P(detect) | P(accept, AWGN) | P(accept, channel) | P(FA-IDS) | P(FA-DFA) |
 |---:|---:|---:|---:|---:|---:|
 | 12 | 1.000 | 1.000 | 1.000 | 0.000 | 0.000 |
 | 8 | 1.000 | 1.000 | 1.000 | 0.000 | 0.000 |
 | 4 | 1.000 | 1.000 | 1.000 | 0.000 | 0.000 |
 | 0 | 1.000 | 1.000 | 1.000 | 0.000 | 0.000 |
-| −4 | 1.000 | 1.000 | 1.000 | 0.000 | 0.000 |
-| −8 | 1.000 | 1.000 | 1.000 | 0.000 | 0.000 |
-| −12 | 1.000 | 1.000 | 0.875 | 0.000 | 0.000 |
-| −16 | 0.812 | 0.188 | 0.250 | 0.000 | 0.000 |
-| −20 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 |
+| -4 | 1.000 | 1.000 | 1.000 | 0.000 | 0.000 |
+| -8 | 1.000 | 1.000 | 1.000 | 0.000 | 0.000 |
+| -12 | 1.000 | 1.000 | 0.875 | 0.000 | 0.000 |
+| -16 | 0.812 | 0.188 | 0.250 | 0.000 | 0.000 |
+| -20 | 0.000 | 0.000 | 0.000 | 0.000 | 0.000 |
 
-Bu tablo, iki farklı başarı tanımını ayırıyor: **IDS tespiti** (“ortamda
-tonal yapı var”) ile **DFA kabulü** (“bu tonal yapı beklenen protokolü
-tamamlıyor”) aynı şey değil. −16 dB’de IDS hâlâ sinyali %81 oranında
-görüyor, fakat DFA kabulü %18–25 bandına düşüyor. Bu ayrım, savunma
-tarafında alarm yorgunluğunu azaltmak için önemli: her tonal aktiviteyi
-“protokol ihlali” saymak yerine, kanıt seviyesini ayrı raporlamak gerekiyor.
+This table separates two different definitions of success: **IDS detection**
+(“there is tonal structure in the environment”) and **DFA acceptance** (“this
+tonal structure completes the expected protocol”) are not the same thing. At
+-16 dB, the IDS still sees the signal 81% of the time, but DFA acceptance falls
+to the 18–25% range. This distinction matters for reducing alarm fatigue on the
+defense side: rather than treating every tonal activity as a “protocol
+violation,” the evidence level should be reported separately.
 
-Yanlış alarm sütunlarının sıfır çıkması, sınırsız bir güvenlik iddiası değil;
-bu deneme sayılarında yalnızca gürültü kaynaklı IDS/DFA kabulü gözlenmediği
-anlamına geliyor. Daha küçük yanlış alarm oranlarını ölçmek için deneme sayısı
-artırılmalı ve farklı odalar, mikrofonlar ve gürültü profilleriyle
-genişletilmelidir.
+The zero false-alarm columns are not an unlimited security claim; they mean
+only that no noise-induced IDS/DFA acceptance was observed with these trial
+counts. Measuring smaller false-alarm rates requires more trials and broader
+testing across rooms, microphones, and noise profiles.
 
-## Sürekli dinleme: ring buffer ve JSONL
+## Continuous listening: ring buffer and JSONL
 
-Bir laboratuvar prototipinde tek bir WAV’ı analiz etmek yeterli değil; alıcının
-aynı anda gelen paketleri kaçırmadan, tekrar üretmeden ve makine tarafından
-okunabilir biçimde akıtması gerekiyor. v1.6.0 ile `tools/cli_listen.m` kayan
-ring buffer modu kazandı:
+In a laboratory prototype, analyzing a single WAV file is not enough; the
+receiver must stream incoming packets without missing or duplicating them, and
+in a machine-readable form. v1.6.0 adds a sliding ring-buffer mode to
+`tools/cli_listen.m`:
 
-- `window_sec = 5.0`, `hop_sec = 0.5` varsayılanlarıyla pencereler öteleniyor.
-- Her kabul edilen ve daha önce görülmemiş `seq_num` için tam bir JSONL satırı
-  yazılıyor; aynı sıra numarası tekrar basılmıyor.
-- `jsonl_out` ile çıktı dosyaya da yönlendirilebiliyor; stdout satırları
-  tamponlanmadan akıtılıyor.
-- Canlı mod `audiorecorder` ile çalışıyor; dosya modu CI’da test edilebiliyor.
+- Windows advance with `window_sec = 5.0` and `hop_sec = 0.5` defaults.
+- A complete JSONL line is written for every accepted, previously unseen
+  `seq_num`; the same sequence number is not emitted again.
+- `jsonl_out` can also route the output to a file; stdout lines are streamed
+  without buffering.
+- Live mode uses `audiorecorder`; file mode can be tested in CI.
 
 ```bash
 make listen-stream FILE=out/audible/tx_frame_sync.wav
 make listen-stream-live STREAM_DURATION=15 STREAM_MAX=3
 ```
 
-Tipik bir akış:
+A typical stream:
 
 ```json
 {"schema":"acoustic-dfa.telemetry/1.0","mode":"stream","status":"ACCEPT",
@@ -240,55 +244,58 @@ Tipik bir akış:
  "streaming":{"enabled":true,"emitted_index":2,"unique_sequences":2}}
 ```
 
-Bu sözleşme, motoru bir SIEM, SOAR veya izleme paneline bağlamayı
-kolaylaştırıyor: her satır bağımsız olarak parse edilebilir; `status`,
-`threat_level`, `auth_ok`, `mac_match`, `sequence_number` ve `replay`
-alanları doğrudan alarm korelasyonunda kullanılabilir.
+This contract makes it easy to connect the engine to a SIEM, SOAR, or
+monitoring dashboard: every line can be parsed independently, and the `status`,
+`threat_level`, `auth_ok`, `mac_match`, `sequence_number`, and `replay` fields
+can be used directly in alarm correlation.
 
-## Savunma tarafında ne işe yarıyor?
+## What does it do for defense?
 
-Bu proje bir “gizli kanal ürünü” değil; tersine, akustik kanalı **görünür ve
-ölçülebilir** kılmak için bir laboratuvar. Katmanların ayrı ayrı raporlanması
-şu soruları yanıtlamayı sağlıyor:
+This project is not a “covert-channel product”; it is a laboratory for making
+an acoustic channel **visible and measurable**. Reporting the layers separately
+helps answer these questions:
 
-1. **Ortamda tonal aktivite var mı?** IDS tarafı `channel_present`,
-   `active_ratio`, `tonal_snr_db_mean` ve alarm sayısını üretiyor.
-2. **Aktivite bir protokol oluşturuyor mu?** DFA, `SABE` gibi beklenen
-   diziyi ve süre kurallarını arıyor; yarım kalan veya sırası bozulan
-   dizileri `suspicious` ya da `unauthorized` olarak işaretliyor.
-3. **Paket taşıma sırasında bozuldu mu?** CRC-8 `integrity_error` veriyor.
-4. **Paket gerçekten yetkili bir kaynaktan mı?** HMAC `auth_failed` veriyor.
-5. **Daha önce görülmüş bir paket tekrar mı oynatılıyor?** Anti-replay
-   penceresi `replay_attack` üretiyor.
+1. **Is there tonal activity in the environment?** The IDS side produces
+   `channel_present`, `active_ratio`, `tonal_snr_db_mean`, and an alarm count.
+2. **Does the activity form a protocol?** The DFA looks for an expected
+   sequence such as `SABE` and the associated duration rules; it marks partial
+   or out-of-order sequences as `suspicious` or `unauthorized`.
+3. **Was the packet corrupted in transit?** CRC-8 reports `integrity_error`.
+4. **Does the packet really come from an authorized source?** HMAC reports
+   `auth_failed`.
+5. **Is a previously seen packet being replayed?** The anti-replay window
+   produces `replay_attack`.
 
-Bu ayrım, özellikle yüksek gürültülü ortamlarda tek bir “alarm” metriğinden
-daha kullanışlı. Örneğin yalnızca tonal yapı görüldüğünde IDS alarmı üretmek
-mümkün; fakat DFA kabulü gerçekleşmedikçe bunu “geçerli komut” saymamak
-gerekiyor. Benzer biçimde HMAC doğrulanmadan gelen bir `SABE` dizisi,
-protokolün şeklini taklit eden bir girişim olabilir.
+This separation is more useful than a single “alarm” metric, especially in
+noisy environments. For example, it is possible to raise an IDS alarm on tonal
+structure alone, but it should not be treated as a valid command unless DFA
+acceptance occurs. Likewise, a `SABE` sequence that fails HMAC may be an
+attempt to imitate the shape of the protocol.
 
-## Sınırlar ve üretim notları
+## Limitations and production notes
 
-Bu çalışma bilinçli olarak bir prototip:
+This work is deliberately a prototype:
 
-- **Kırpılmış MAC:** Varsayılan `MAC_TAG` 2 bayttır. Eğitim ve regresyon
-  testleri için yeterli olsa da üretimde daha uzun etiket, güvenli anahtar
-  saklama ve anahtar rotasyonu gerekir.
-- **CRC-8 kriptografik değildir:** Yalnızca taşıma hatasını sezer; kimlik
-  doğrulama iddiası HMAC katmanına aittir.
-- **Anti-replay oturum bazlıdır:** 1 baytlık sayaç ve 64 paketlik pencere,
-  laboratuvar ölçeğinde anlamlıdır. Uzun süreli dağıtımda kalıcı sayaç
-  durumu, cihaz kimliği ve senkronizasyon politikası gerekir.
-- **Simülasyon gerçek odanın yerini tutmaz:** Yankı, mobilya, fan, HVAC ve
-  mikrofon otomatik kazancı gibi etkiler saha testiyle doğrulanmalıdır.
-- **Deneme sayıları sınırlıdır:** Monte Carlo tablosundaki sıfır yanlış
-  alarm, daha büyük örneklemde de sıfır kalacağı anlamına gelmez.
-- **Etik sınır:** Araç yalnızca yetkili sistemlerde, kendi laboratuvar
-  ortamınızda ve savunma/ölçüm amacıyla kullanılmalıdır.
+- **Truncated MAC:** The default `MAC_TAG` is 2 bytes. Although sufficient for
+  training and regression tests, production requires longer tags, secure key
+  storage, and key rotation.
+- **CRC-8 is not cryptographic:** It detects transport errors only; the
+  authentication claim belongs to the HMAC layer.
+- **Anti-replay is session-based:** A 1-byte counter and a 64-packet window are
+  meaningful at laboratory scale. Long-term deployment requires persistent
+  counter state, device identity, and a synchronization policy.
+- **Simulation is not a substitute for a real room:** Effects such as echo,
+  furniture, fans, HVAC, and microphone automatic gain control must be
+  validated through field testing.
+- **Trial counts are limited:** The zero false alarms in the Monte Carlo table
+  do not imply that the rate will remain zero in a larger sample.
+- **Ethical boundary:** The tool must be used only on authorized systems, in
+  your own laboratory environment, and for defense/measurement purposes.
 
-## Yeniden üretim
+## Reproduction
 
-Proje GNU Octave 8.4+ ve `octave-signal` paketiyle çalışıyor. Temel komutlar:
+The project runs with GNU Octave 8.4+ and the `octave-signal` package. Basic
+commands:
 
 ```bash
 # Bağımlılıklar (Debian/Ubuntu)
@@ -312,35 +319,37 @@ make listen FILE=out/audible/tx_frame_sync.wav
 make listen-stream FILE=out/audible/tx_frame_sync.wav
 ```
 
-`make verify` son çalıştırmada `ALL TESTS PASSED` ve `EXIT:0` verdi; iki
-profil de `ACCEPT` üretti. Test özetinde kimlik doğrulama, yanlış anahtar,
-replay ve streaming dedupe satırları ayrıca görünüyor:
+`make verify` returned `ALL TESTS PASSED` and `EXIT:0` in the last run; both
+profiles also produced `ACCEPT`. The test summary additionally shows the
+authentication, wrong-key, replay, and streaming-deduplication lines:
 
 ```text
 auth: mac=1 auth=1 seq=0 | wrong-key=REJECT/1 | replay=REJECT/1
 stream: lines=2 seq=60/61 dedupe_lines=1 jsonl=2
 ```
 
-## Sonuç
+## Conclusion
 
-`acoustic-dfa-engine`, akustik bir gizli kanalı yalnızca “sinyal var / yok”
-düzeyinde değil; fiziksel katman, protokol geçişleri, taşıma bütünlüğü,
-kaynak kimliği ve tekrar saldırısı katmanlarında birlikte modelleyen küçük ama
-uçtan uca bir laboratuvar. DFA, gürültü içindeki tonları anlamlı bir protokol
-sırasına bağlarken; CRC-8, HMAC-SHA-256 ve anti-replay penceresi “geçerli
-görünen” ile “gerçekten yetkili” arasındaki farkı görünür kılıyor.
+`acoustic-dfa-engine` is a small but end-to-end laboratory that models an
+acoustic covert channel not only at the “signal present / absent” level, but
+jointly across the physical layer, protocol transitions, transport integrity,
+source identity, and replay attacks. The DFA ties tones in noise to a
+meaningful protocol sequence, while CRC-8, HMAC-SHA-256, and the anti-replay
+window make the difference between “apparently valid” and “actually
+authorized” visible.
 
-Bir sonraki adım, bu hattı farklı odalarda ve farklı mikrofon/hoparlör
-donanımlarıyla daha büyük örneklemlerde doğrulamak; kırpılmış MAC’in yanına
-daha güçlü anahtar yönetimi ve kalıcı replay durumu eklemek olacak.
+The next step is to validate this pipeline in different rooms and with
+different microphone/speaker hardware at larger sample sizes, and to add
+stronger key management and persistent replay state alongside the truncated
+MAC.
 
-## Kaynaklar
+## References
 
-- Depo: <https://github.com/kurtulusutkucenik/acoustic-dfa-engine>
-- Yol haritası: [`PLAN.md`](../PLAN.md)
-- Çerçeve ve güvenlik ayrıntıları: [`README.md`](../README.md)
-- DFA motoru: [`dfa_engine.m`](../dfa_engine.m)
-- Monte Carlo analizi: [`analysis/run_analysis.m`](../analysis/run_analysis.m)
+- Repository: <https://github.com/kurtulusutkucenik/acoustic-dfa-engine>
+- Roadmap: [`PLAN.md`](../PLAN.md)
+- Frame and security details: [`README.md`](../README.md)
+- DFA engine: [`dfa_engine.m`](../dfa_engine.m)
+- Monte Carlo analysis: [`analysis/run_analysis.m`](../analysis/run_analysis.m)
 - Streaming CLI: [`tools/cli_listen.m`](../tools/cli_listen.m)
-- FIPS 180-4 SHA-256 ve RFC 4231 HMAC referansları: `lib/sha256.m`,
+- FIPS 180-4 SHA-256 and RFC 4231 HMAC references: `lib/sha256.m`,
   `lib/hmac_sha256.m`
