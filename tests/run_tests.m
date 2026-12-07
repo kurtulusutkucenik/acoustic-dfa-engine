@@ -379,6 +379,17 @@ assert(strcmp(rpt_m.status, 'ACCEPT'));
 assert(rpt_m.integrity_ok);
 assert(strcmp(rpt_m.payload_hex, 'DEADBEEF'));
 
+% 9j. Ayni sembolun kisa bir tespit bosluguyla ikiye bolunmesi tek burst
+% sayilmali; gercek guard boslugu olan tekrar eden semboller ayrilmali.
+near_split = [repmat('5', 1, 8), repmat(cfg_f.idle_symbol, 1, 2), ...
+              repmat('5', 1, 5)];
+[b_near, ~, ~] = burst_segment(near_split, cfg_f.idle_symbol, cfg_f);
+assert(strcmp(b_near, '5'));
+far_split = [repmat('5', 1, 5), repmat(cfg_f.idle_symbol, 1, 4), ...
+             repmat('5', 1, 5)];
+[b_far, ~, ~] = burst_segment(far_split, cfg_f.idle_symbol, cfg_f);
+assert(strcmp(b_far, '55'));
+
 % ---------------------------------------------------------------------
 % 10. Faz 2: preamble senkronizasyonu + rastgele baslangic gecikmesi
 % ---------------------------------------------------------------------
@@ -545,6 +556,147 @@ assert(~isempty(C_err.error));
 assert(~C_err.accepted);
 
 % ---------------------------------------------------------------------
+% 13. Faz 5: tekrarlı loopback + rastgele payload
+% ---------------------------------------------------------------------
+% Her trial ayri TX/RX; varsayilan WAV artefaktlarini degistirdigi icin
+% dosya/CLI testlerinden sonra kosar.
+res_lbr = loopback_test('mode', 'sim', 'profile', 'audible', ...
+                        'payload', 'random', 'repeat', 3, 'lead', 0.2, ...
+                        'snr', 40, 'channel', false, 'seed', 2025, ...
+                        'out', fullfile(tmpdir, 'loopback_repeat.json'), ...
+                        'quiet', true);
+assert(res_lbr.repeat == 3);
+assert(res_lbr.attempts == 3);
+assert(numel(res_lbr.trials) == 3);
+assert(res_lbr.accepted_count == 3);
+assert(res_lbr.dfa_accepted_count == 3);
+assert(strcmp(res_lbr.dfa_status, 'ACCEPT'));
+assert(numel(res_lbr.dfa_reasons) == 3);
+assert(res_lbr.capture_ok_count == 3);
+assert(res_lbr.capture_fail_count == 0);
+assert(res_lbr.capture_ok);
+assert(abs(res_lbr.success_rate - 1) < 1e-9);
+assert(strcmp(res_lbr.status, 'ACCEPT'));
+assert(strcmp(res_lbr.payload_mode, 'random'));
+assert(strcmp(res_lbr.payload_hex, 'RANDOM'));
+assert(numel(res_lbr.payloads) == 3);
+for k = 1:3
+  assert(numel(res_lbr.trials(k).payload_hex) == 8);
+  assert(strcmp(res_lbr.trials(k).status, 'ACCEPT'));
+  assert(strcmp(res_lbr.trials(k).payload_mode, 'random'));
+  assert(res_lbr.trials(k).capture_ok);
+  assert(res_lbr.trials(k).capture.ok);
+  assert(res_lbr.trials(k).capture.peak > 0);
+  assert(isfield(res_lbr.trials(k).capture, 'clip_fraction'));
+  assert(res_lbr.trials(k).capture.clip_fraction == 0);
+  assert(~res_lbr.trials(k).capture.clipped);
+end
+R_lbr = jsondecode(fileread(res_lbr.paths.report_json));
+assert(R_lbr.repeat == 3);
+assert(R_lbr.accepted_count == 3);
+assert(R_lbr.dfa_accepted_count == 3);
+assert(strcmp(R_lbr.dfa_status, 'ACCEPT'));
+assert(numel(R_lbr.dfa_reasons) == 3);
+assert(R_lbr.capture_ok_count == 3);
+assert(R_lbr.capture_fail_count == 0);
+assert(R_lbr.capture_ok);
+assert(numel(R_lbr.trials) == 3);
+assert(R_lbr.trials(1).capture.ok);
+
+% 13b. Varsayilan MIN_PEAK ve MAX_CLIP config'ten gelir.
+assert(abs(res_lbr.trials(1).capture.min_peak - ...
+           cfg_f.loopback.live_min_peak) < 1e-12);
+assert(abs(res_lbr.trials(1).capture.max_clip_fraction - ...
+           cfg_f.loopback.max_clip_fraction) < 1e-12);
+
+% 13c. Repeat ozeti de kayit sagligini yansitir: tum trial'lar dusuk
+% seviyedeyse DFA kabul etse bile ust seviye REJECT/low_level olur.
+res_lbr_low = loopback_test('mode', 'sim', 'profile', 'audible', ...
+                            'payload', 'random', 'repeat', 3, 'lead', 0.2, ...
+                            'snr', 40, 'channel', false, 'seed', 2026, ...
+                            'min_peak', 2.0, ...
+                            'out', fullfile(tmpdir, 'loopback_repeat_low.json'), ...
+                            'quiet', true);
+assert(res_lbr_low.accepted_count == 0);
+assert(res_lbr_low.dfa_accepted_count == 3);
+assert(res_lbr_low.capture_ok_count == 0);
+assert(res_lbr_low.capture_fail_count == 3);
+assert(strcmp(res_lbr_low.status, 'REJECT'));
+assert(strcmp(res_lbr_low.threat_level, 'low_level'));
+assert(~res_lbr_low.accepted);
+
+% 13d. Dusuk RX tepe genligi: DFA goreli esiklerle cozse bile trial
+% reddedilmeli; boylece USB/ses cihazi dropout'i basari gibi gorunmez.
+[y_low_src, ~] = tx_modulator('0xDEADBEEF', cfg_f, ...
+                              fullfile(tmpdir, 'low_src.wav'));
+low_wav = fullfile(tmpdir, 'low_rx.wav');
+audiowrite(low_wav, 1e-3 * y_low_src, cfg_f.fs);
+res_low = loopback_test('mode', 'file', 'input', low_wav, ...
+                        'profile', 'audible', 'min_peak', 0.123, ...
+                        'out', fullfile(tmpdir, 'loopback_low.json'), ...
+                        'quiet', true);
+assert(abs(res_low.capture.min_peak - 0.123) < 1e-12);
+assert(res_low.capture.peak < 0.123);
+assert(res_low.capture.clip_fraction == 0);
+assert(~res_low.capture_ok);
+assert(strcmp(res_low.dfa_status, 'ACCEPT'));
+assert(strcmp(res_low.status, 'REJECT'));
+assert(~res_low.accepted);
+assert(strcmp(res_low.threat_level, 'low_level'));
+assert(~isempty(strfind(res_low.capture.reason, 'low_rx_peak')));
+R_low = jsondecode(fileread(res_low.paths.report_json));
+assert(strcmp(R_low.status, 'REJECT'));
+assert(strcmp(R_low.dfa_status, 'ACCEPT'));
+assert(R_low.capture.ok == false);
+assert(R_low.accepted == false);
+
+% 13e. MIN_PEAK=0 saglik kontrolunu kapatir (DFA karari tek basina).
+res_low_off = loopback_test('mode', 'file', 'input', low_wav, ...
+                            'profile', 'audible', 'min_peak', 0, ...
+                            'out', fullfile(tmpdir, 'loopback_low_off.json'), ...
+                            'quiet', true);
+assert(res_low_off.capture.min_peak == 0);
+assert(res_low_off.capture_ok);
+assert(strcmp(res_low_off.status, 'ACCEPT'));
+
+% 13f. Clipping hard gate: doygun RX, DFA/CRC basarili olsa bile
+% max_clip_fraction asilinca REJECT/saturated olur.
+clip_wav = fullfile(tmpdir, 'clip_rx.wav');
+clip_src = max(-1, min(1, 2 * y_low_src));
+audiowrite(clip_wav, clip_src, cfg_f.fs);
+res_clip = loopback_test('mode', 'file', 'input', clip_wav, ...
+                        'profile', 'audible', 'min_peak', 0, ...
+                        'out', fullfile(tmpdir, 'loopback_clip.json'), ...
+                        'quiet', true);
+assert(res_clip.capture.clip_fraction > cfg_f.loopback.max_clip_fraction);
+assert(res_clip.capture.clipped);
+assert(~res_clip.capture_ok);
+assert(~res_clip.accepted);
+assert(strcmp(res_clip.status, 'REJECT'));
+assert(strcmp(res_clip.threat_level, 'saturated'));
+assert(abs(res_clip.capture.max_clip_fraction - ...
+           cfg_f.loopback.max_clip_fraction) < 1e-12);
+assert(~isempty(strfind(res_clip.capture.reason, 'clipped_rx')));
+R_clip = jsondecode(fileread(res_clip.paths.report_json));
+assert(R_clip.capture.clip_fraction > 0);
+assert(R_clip.capture.clipped == true);
+assert(R_clip.capture.ok == false);
+assert(R_clip.accepted == false);
+assert(strcmp(R_clip.status, 'REJECT'));
+assert(strcmp(R_clip.threat_level, 'saturated'));
+
+% 13g. MAX_CLIP=1 clip gate'ini kapatir; tanilama alanlari korunur.
+res_clip_off = loopback_test('mode', 'file', 'input', clip_wav, ...
+                            'profile', 'audible', 'min_peak', 0, ...
+                            'max_clip_fraction', 1, ...
+                            'out', fullfile(tmpdir, 'loopback_clip_off.json'), ...
+                            'quiet', true);
+assert(res_clip_off.capture.clip_fraction > 0);
+assert(res_clip_off.capture.clipped);
+assert(res_clip_off.capture_ok);
+assert(strcmp(res_clip_off.status, 'ACCEPT'));
+
+% ---------------------------------------------------------------------
 % Temizlik ve ozet
 % ---------------------------------------------------------------------
 rmdir(tmpdir, 's');
@@ -567,5 +719,19 @@ printf(' loopback: sim=%s file=%s | calib_prom=%.1f | mc_channel=%s\n', ...
        res_lb.status, res_lbf.status, ...
        cal_n.recommended.min_prominence_db, ...
        mat2str(r_mc_ch.p_accept, 2));
+printf(' loopback repeat: trials=%d accepted=%d status=%s random=%s capture=%d/%d\n', ...
+       res_lbr.repeat, res_lbr.accepted_count, res_lbr.status, ...
+       res_lbr.payload_mode, res_lbr.capture_ok_count, res_lbr.repeat);
+printf(' low-rx: dfa=%s trial=%s capture=%d peak=%.4f min=%.3f | off=%s\n', ...
+       res_low.dfa_status, res_low.status, res_low.capture_ok, ...
+       res_low.capture.peak, res_low.capture.min_peak, res_low_off.status);
+printf(' low-rx repeat: accepted=%d dfa=%d capture=%d/%d status=%s threat=%s\n', ...
+       res_lbr_low.accepted_count, res_lbr_low.dfa_accepted_count, ...
+       res_lbr_low.capture_ok_count, res_lbr_low.repeat, ...
+       res_lbr_low.status, res_lbr_low.threat_level);
+printf(' clip: fraction=%.3f gate=%.3f capture_ok=%d threat=%s | off=%s\n', ...
+       res_clip.capture.clip_fraction, res_clip.capture.max_clip_fraction, ...
+       res_clip.capture_ok, res_clip.threat_level, res_clip_off.status);
+
 printf(' cli: file=%s noise=%s error=%d | oneline=1\n', ...
        C_cli.status, C_noise.status, ~C_err.ok);

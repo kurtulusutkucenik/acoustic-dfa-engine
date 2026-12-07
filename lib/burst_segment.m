@@ -19,6 +19,10 @@ function [bursts, bstart, bend] = burst_segment(symbols, idle, cfg)
 %   (symbol_dur + guard_dur) periyodundan belirgin sekilde uzun kosular
 %   zamanlamaya gore birden fazla burst'e bolunur.
 %
+%   Ayni sembolun iki parcasi arasinda nominal periyodun %20'sinden kisa bir
+%   idle bosluk olusursa (tespit titremesi), parcalar tek burst'e birlesir.
+%   Gercek tekrar eden nibble'lar arasindaki guard bu esigin ustundedir.
+%
 %   Bu yardimci hem dfa_engine (cerceve ayristirma) hem de detect_preamble
 %   (senkronizasyon) tarafindan paylasilir.
 
@@ -73,6 +77,33 @@ function [bursts, bstart, bend] = burst_segment(symbols, idle, cfg)
       bend(end+1)   = j;     %#ok<AGROW>
     end
     i = j + 1;
+  end
+
+  % Ayni sembolun iki parcasi arasinda kisa bir idle bosluk olusabilir:
+  % ornekleme/tespit titremesi yuzunden tek fiziksel ton iki burst'e
+  % bolunurse fazladan bir sembol gibi gorunur. Guard suresinden cok kisa
+  % (nominal periyodun %20'si) olan ayni-sembol bosluklarini birlestir.
+  % Gercek tekrar eden nibble'lar arasindaki guard bu esigin ustunde kalir.
+  if period > 0 && numel(bursts) > 1
+    max_gap = max(1, round(0.20 * period));
+    merged_bursts = '';
+    merged_bstart = [];
+    merged_bend   = [];
+    for m = 1:numel(bursts)
+      if ~isempty(merged_bursts) && bursts(m) == merged_bursts(end)
+        gap = bstart(m) - merged_bend(end) - 1;
+        if gap > 0 && gap <= max_gap
+          merged_bend(end) = bend(m);
+          continue;
+        end
+      end
+      merged_bursts(end+1) = bursts(m);       %#ok<AGROW>
+      merged_bstart(end+1) = bstart(m);       %#ok<AGROW>
+      merged_bend(end+1)   = bend(m);         %#ok<AGROW>
+    end
+    bursts = merged_bursts;
+    bstart = merged_bstart;
+    bend   = merged_bend;
   end
 end
 

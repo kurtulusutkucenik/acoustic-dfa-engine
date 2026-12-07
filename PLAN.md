@@ -7,6 +7,16 @@
 > **Mevcut durum (2026-12-07):** v0.1 baseline (`cf33c4c`) + Faz 1 payload
 > çerçevesi + Faz 2 preamble senkronizasyonu + Faz 3 akustik loopback ve
 > oda gürültüsü kalibrasyonu + Faz 4 headless CLI/JSON telemetrisi tamamlandı.
+> Faz 5'in 1. ve 2. adımı da tamamlandı: tekrarlı canlı test altyapısı
+> (`loopback_test` `repeat`/`random` payload + özet rapor) ve `tools/`
+> altındaki Python analiz yardımcıları hazır. 15 koşuluk ilk saha matrisinde
+> USB ses cihazı dropout'ları DFA tarafından yanlışlıkla `ACCEPT` sayıldı;
+> RX tepe genliği tabanlı kayıt-sağlığı kontrolü (`MIN_PEAK`) eklendi.
+> Düzeltme sonrası matris `15/15 ACCEPT` verse de RX doygundu; clip tanılaması
+> ve `MAX_CLIP` hard gate'i eklendi. Temiz %60 kazançla 2026-12-07 matrisi
+> `15/15 ACCEPT`, `capture=15/15`, `clip=0.000`, CRC-8 OK verdi. Aynı sembolün
+> kısa tespit boşluğuyla ikiye bölünmesini birleştiren `burst_segment`
+> düzeltmesi de eklendi.
 > `make verify` → `ALL TESTS PASSED`; duyulabilir ve ultrasonik profiller
 > `ACCEPT`; çerçeve modu payload + CRC-8 bütünlük doğrulaması ile çalışıyor ve
 > 0–2 s rastgele başlangıç gecikmesinden sonra paketi otomatik yakalıyor.
@@ -70,6 +80,28 @@
 - [x] `tests/run_tests.m`: ACCEPT WAV'ında tek satır JSON + schema + payload + sync, yalnızca gürültüde `IDLE`, geçersiz yolda `ok=false` hata JSON'u ve `json_out` dosya eşliği testleri eklendi.
 - [x] Doğrulama: `make test` / `make verify` yeşil; `cli: file=ACCEPT noise=IDLE error=1 | oneline=1`; çıktı stdout'u tam olarak bir satır. CI run `47711928498` başarılı. Gerçek mikrofonla canlı `cli_listen` (TX `paplay` ile hoparlörden) `status=ACCEPT`, `payload=DEADBEEF`, `crc8_match=true`, `source=microphone` verdi; tek satır JSON sözleşmesi doğrulandı.
 
+## Faz 5: Saha Güvenilirliği — Tekrarlı Canlı Test (Tamamlandı — 2026-12-07)
+**Hedef:** Tek bir başarılı canlı ölçümü tekrarlanabilir bir başarı oranına dönüştürmek; protokolü veya eşikleri büyütmeden önce saha verisi toplamak.
+
+**Adım 1 — test altyapısı (tamamlandı):**
+- [x] `tools/analyze_pair.py` ve `tools/spectrum_time.py`, `/tmp` altından `tools/` altına taşındı; TX/RX korelasyonu, offset, RMS/tepe/clip ve zaman-frekans özeti aynı komutlarla alınabiliyor.
+- [x] `tools/loopback_test.m`: `'repeat', N` ile her tekrarı ayrı TX/RX olarak koşuyor; `'payload', 'random'` ile tekrar başına 4 bayt rastgele payload üretiyor. Üst seviye raporda `repeat`, `attempts`, `accepted_count`, `success_rate`, `payload_mode`, `payloads`, `trials` ve `status` (`ACCEPT`/`PARTIAL`/`REJECT`) bulunuyor.
+- [x] Tekrar artefaktları: ilk N-1 koşu `_trialNN` sonekli WAV/engine JSON, son koşu standart `loopback_*` adları; `file` modunda `repeat>1` ve `random` payload açık hata veriyor.
+- [x] `Makefile`: `REPEAT`, `PAYLOAD`, `FALLBACK`, `MIN_PEAK`, `MAX_CLIP` değişkenleri; `make loopback-live DURATION=6 REPEAT=15 PAYLOAD=random FALLBACK=0 MIN_PEAK=0.02 MAX_CLIP=0.05` tek satırlık canlı matris komutu.
+- [x] `tools/loopback_test.m` kayıt-sağlığı: canlı tekrarlarda tek `audiorecorder` yeniden kullanılıyor ve ilk kayıttan önce `recorder_warmup_sec` kadar ısınma yapılıyor. Her trial'da RX `peak`/`rms` ölçülüp `min_peak` (varsayılan `0.02`) ile karşılaştırılıyor; DFA `ACCEPT` dese bile düşük seviyeli trial `status=REJECT`, `threat_level=low_level` oluyor. `dfa_status`/`dfa_accepted` ayrı alanlarda korunuyor; `MIN_PEAK=0` kontrolü kapatıyor. Doygunluk `capture.clip_fraction`/`capture.clipped` ile raporlanıyor; `max_clip_fraction` (varsayılan `0.05`) aşılırsa trial `status=REJECT`, `threat_level=saturated` oluyor; `MAX_CLIP=1` gate'i kapatıyor.
+- [x] `tests/run_tests.m` §13: 3 tekrarlı sim + rastgele payload; trial sayısı, payload formatı, `accepted_count`, `success_rate`, `ACCEPT`, `capture_ok_count` ve JSON `trials` dizisi doğrulanıyor. Ek olarak varsayılan/override `min_peak`, 1e-3 ölçekli düşük RX WAV'ında `DFA=ACCEPT` iken `trial=REJECT`, `MIN_PEAK=0` ile kontrolün kapanması; doygun WAV'da `MAX_CLIP` reddi ve `MAX_CLIP=1` ile kapanması test ediliyor.
+- [x] `lib/burst_segment.m`: aynı sembolün 2 çerçevelik kısa tespit boşluğuyla ikiye bölünmesi tek burst'e birleştiriliyor; gerçek guard aralığı olan tekrar eden nibble'lar ayrı kalıyor (§9j). Repeat özetine `dfa_status`, `dfa_reasons`, `capture_reasons`; trial'a `dfa_reason`/`dfa_alarms` eklendi.
+- [x] Doğrulama: `make test` yeşil (`loopback repeat: trials=3 accepted=3 status=ACCEPT random=random capture=3/3`; `low-rx: dfa=ACCEPT trial=REJECT capture=0 ... | off=ACCEPT`; `clip: fraction=0.160 gate=0.050 capture_ok=0 threat=saturated | off=ACCEPT`); `make verify` → `EXIT:0`, `ALL TESTS PASSED`, duyulabilir ve ultrasonik profiller `ACCEPT`. Canlı sessiz kayıt denemesi `peak=0.0000` ile `REJECT` verdi ve ses seviyeleri değişmedi.
+
+**Adım 2 — 15 tekrarlı canlı saha matrisi (düzeltme sonrası koşuldu — 2026-12-07):**
+- [x] İlk 15 koşu alındı; ancak USB ses cihazı bazı trial'larda resetlendi ve RX neredeyse sıfıra düştü. DFA göreli eşikleri bu artığı çözebildiği için rapor yanıltıcı biçimde `15/15 ACCEPT` gösterdi. Kayıtlarda trial 13 `peak=0.0106`, trial 14 `0.0080`, final `0.0091`; yeni `min_peak=0.02` ile aynı WAV'ların tekrar oynatımı `12/15 ACCEPT`, 3 `REJECT/low_level` verdi.
+- [x] Kök neden kodda ses seviyesi düşürme olmadığı, cihazın reset/dropout yaşadığı şeklinde belirlendi; tek `audiorecorder` + `min_peak` tabanlı kayıt-sağlığı kontrolü eklendi. 3 turluk sessiz canlı koşu tek recorder'ın yeniden kullanıldığını (`duration≈3.0 s`/trial, cihaz hatası yok) ve tüm turların `REJECT/low_level` olduğunu doğruladı.
+- [x] Düzeltme sonrası `make loopback-live DURATION=6 REPEAT=15 PAYLOAD=random FALLBACK=0 MIN_PEAK=0.02` koşuldu: `15/15 ACCEPT`, `capture=15/15`, `fallback_from=''`; 15 rastgele payload'ın tamamı CRC-8 OK. `alarm_count=12` yalnızca `frame_format_warning: N trailing burst(s) after END` uyarılarından geliyor; integrity/CRC sonucunu etkilemiyor.
+- [x] Artefaktlar `out/loopback/` altında; ayrıca `/tmp/loopback_live_15trial_20261207_110520/`, `/tmp/loopback_live_clipgate_20261207_111343/`, `/tmp/loopback_live_clean_20261207_112639/` (12/15, merge öncesi) ve `/tmp/loopback_live_clean15_20261207_113106/` (final 15/15) altına kopyalandı. 15 trial'ın tamamı gerçek `live` modda koştu, simülasyona fallback olmadı.
+- [x] Doygunluk bulgusu: aynı canlı koşuda source %147 / sink %150 ile RX doygun. Tüm WAV'larda `peak≈1.00003`, örneklerin `%20.8–36.5`'i `>=0.999`. Clip tanılaması eklendikten sonra aynı kazançla tekrar koşuldu: görünürde `15/15 ACCEPT`, fakat `capture_clip_max=0.277`, 15/15 trial `clipped`, `alarm_count=14` (yine yalnızca trailing burst). `max_clip_fraction=0.05` hard gate'i eklendi; son canlı WAV'ın yeni kodla replay'i `status=REJECT`, `threat_level=saturated`, `clip=0.237` verdi; aynı kazançla yeni koşu da `0/15 REJECT` verecek.
+- [x] Temiz kazanç doğrulaması (source/sink %60): `make loopback-live DURATION=6 REPEAT=15 PAYLOAD=random FALLBACK=0 MIN_PEAK=0.02 MAX_CLIP=0.05` → `15/15 ACCEPT`, `capture=15/15`, `peak 0.2202–0.2281`, `capture_clip_max=0.000/0.050`, `dfa_status=ACCEPT`, CRC-8 OK; 15 payload TX dizisiyle eşleşti. `alarm_count=2` yalnızca T07/T15 trailing-burst uyarısı. Aynı kazançla ilk koşuda `12/15` alınmıştı; T09 kısa-boşluk birleştirmesiyle replay'de `ACCEPT` oldu, T02/T08 eksik-sembol hataları yeni koşuda düzeldi.
+- [x] Sonuçlar README/PLAN'a işlendi; başarı oranı protokol/eşik değişikliği gerektirmiyor. Gelecekte tekrarlanabilirlik için canlı matris birden çok koşu ve artefakt replay'i ile değerlendirilmeli.
+
 ---
 
 ## Takip Kayıtları
@@ -80,3 +112,4 @@
 | 2026-12-07 | Faz 2 | Tamamlandı | `PQP` preamble + kayan pencere senkronizasyonu; `capture=6/6`, `make verify` yeşil. |
 | 2026-12-07 | Faz 3 | Tamamlandı | Sim/file loopback + oda gürültüsü kalibrasyonu + kanal geçişli Monte Carlo; `make verify` yeşil, CI `47710593702`/`47713130793` başarılı. Gerçek USB mikrofon + dahili hoparlör canlı döngü: `ACCEPT`, `DEADBEEF`, CRC OK; akustik birleşik tekrarlı nibble regresyonu eklendi. |
 | 2026-12-07 | Faz 4 | Tamamlandı | `cli_listen` tek satır JSON telemetrisi (file/live/auto, hata sözleşmesi, isteğe bağlı dosya çıktıları); `make verify` yeşil, CI `47711928498` başarılı; sürüm `1.5.0`; gerçek mikrofon canlı kayıt `ACCEPT`/`DEADBEEF`. |
+| 2026-12-07 | Faz 5 | Tamamlandı | Adım 1-2 tamamlandı: Python analiz araçları `tools/` altında; `loopback_test` `repeat`/`random` payload + özet `trials` raporu; `MIN_PEAK` kayıt-sağlığı ve `MAX_CLIP` doygunluk gate'i eklendi. Temiz %60 kazançla canlı matris `15/15 ACCEPT`, `capture=15/15`, `clip=0.000`, CRC-8 OK; T09 kısa-boşluk birleştirmesi replay'de doğrulandı. `make test` / `make verify` yeşil. |

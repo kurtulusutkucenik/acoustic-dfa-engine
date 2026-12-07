@@ -401,6 +401,11 @@ function cfg = config(profile, sequence, mode)
   cfg.loopback.channel_enabled = true; % sim: kanal bozulmalarini uygula
   cfg.loopback.seed         = 7331;    % sim: deterministik gecikme/tohum
   cfg.loopback.play_lead_sec = 0.5;    % live: kayit basladiktan sonra TX [s]
+  cfg.loopback.recorder_warmup_sec = 0.5; % live: ilk kayit oncesi isinma [s]
+  cfg.loopback.live_min_peak = 0.02;   % loopback: min RX tepe genligi (tum modlar)
+  cfg.loopback.clip_level   = 0.999;   % loopback: clip sayilan mutlak ornek seviyesi
+  cfg.loopback.clip_warn_fraction = 0.01; % loopback: uyari icin clip orani esigi
+  cfg.loopback.max_clip_fraction = 0.05; % loopback: kabul icin max clip orani (1 = kapali)
   cfg.loopback.output_dir   = fullfile(root, 'out', 'loopback');
   cfg.loopback.wav_tx       = fullfile(cfg.loopback.output_dir, ...
                                        'loopback_tx.wav');

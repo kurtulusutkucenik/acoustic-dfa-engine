@@ -52,6 +52,16 @@ projesi.
 - **Akustik loopback (Faz 3):** `tools/loopback_test.m`; sentetik (`sim`),
   kaydedilmis WAV (`file`) veya gercek hoparlor-mikrofon dongusunu (`live`)
   ayni `dsp_frontend -> dfa_engine` hattina verir ve JSON telemetri uretir.
+- **Tekrarli saha testi (Faz 5):** `loopback_test('repeat', N,
+  'payload', 'random')` her tekrari ayri TX/RX olarak kosar; `accepted_count`,
+  `success_rate`, `status` (`ACCEPT`/`PARTIAL`/`REJECT`) ve `trials` dizisi
+  iceren ozet rapor uretir. Canli tekrarlarda tek bir `audiorecorder` yeniden
+  kullanilir; her trial'in RX tepe genligi `min_peak` esigine ve doygunluk
+  orani `max_clip_fraction` gate'ine karsi kontrol edilir. Dusuk seviyeli
+  kayitlar `REJECT` / `threat_level=low_level`, asiri doygun kayitlar
+  `REJECT` / `threat_level=saturated` olarak isaretlenir; `MIN_PEAK=0` ve
+  `MAX_CLIP=1` kontrolleri kapatir. `tools/analyze_pair.py` ve
+  `tools/spectrum_time.py` kayitlari hizlica inceler.
 - **Oda gurultusu kalibrasyonu (Faz 3):** `tools/calibrate_noise.m`; WAV
   veya mikrofon kaydindan gurultu tabanini, ton/floor oranini ve saf
   gurultudeki `prominence`/`peak_fraction` p99 degerlerini olcup
@@ -82,7 +92,9 @@ acoustic-dfa-engine/
 |-- tools/
 |   |-- loopback_test.m   # Faz 3: sim/file/live akustik loopback hatti
 |   |-- calibrate_noise.m # Faz 3: oda gurultusu profili + esik onerisi
-|   `-- cli_listen.m      # Faz 4: tek satir JSON headless telemetri
+|   |-- cli_listen.m      # Faz 4: tek satir JSON headless telemetri
+|   |-- analyze_pair.py   # TX/RX WAV korelasyon + spektrum karsilastirmasi
+|   `-- spectrum_time.py  # WAV zaman/frekans ozeti
 |-- lib/
 |   |-- goertzel_power.m  # Goertzel bankasi (IIR filter ile vektorize)
 |   |-- frame_signal.m    # Ortusen cerceveleme
@@ -163,6 +175,12 @@ make loopback-live
 # veya daha uzun kayit / ultrasonik profil:
 DFA_PROFILE=ultrasonic octave --no-gui \
   --eval "addpath('tools'); loopback_test('mode','live','duration',6)"
+
+# 15 tekrarlı saha testi; her tekrarda rastgele 4 bayt payload.
+# FALLBACK=0, canli kayit basarisiz olursa sim'e dusmesini engeller.
+# MIN_PEAK dropout'u, MAX_CLIP doygun RX'i reddeder (MAX_CLIP=1 kapali).
+make loopback-live DURATION=6 REPEAT=15 PAYLOAD=random FALLBACK=0 \
+  MIN_PEAK=0.02 MAX_CLIP=0.05
 ```
 
 Oda gurultusu kalibrasyonu:
@@ -295,7 +313,9 @@ Ek kurallar:
   karsilastirmasi icin bir parmak izidir.
 - **Tehdit siniflandirmasi:** `ids.threat_level`; kanal yoksa `clear`, alarmsiz
   tamamlanan gecerli protokol `authorized`, ihlal alarmi `unauthorized`,
-  alarmli kabul veya yarim/eksik protokol `suspicious` olur.
+  alarmli kabul veya yarim/eksik protokol `suspicious` olur. Loopback tekrar
+  ozetinde kayit-sagligi basarisizligi ayrica `low_level` (dusuk RX) veya
+  `saturated` (doygun RX), karisik durumlar `mixed` olarak isaretlenir.
 - **Deterministiklik:** Ayni sembol dizisi ve ayni `cfg` her zaman ayni
   durum/alarm sonucunu verir. Zaman damgasi disinda rastgelelik yoktur;
   AWGN tohumu `cfg.tx.seed` ile sabittir.
@@ -511,6 +531,11 @@ Tum ayarlar `config.m` icinde tek yerde toplanmistir. Sik degistirilenler:
 | `cfg.loopback.snr_db` | 8 | Sim AWGN SNR |
 | `cfg.loopback.live_snr_db` | 40 | Live hoparlor TX SNR'i |
 | `cfg.loopback.channel_enabled` | `true` | Sim modda kanal bozulmalari |
+| `cfg.loopback.recorder_warmup_sec` | 0.5 | Live recorder ilk acilis isinmasi [s] |
+| `cfg.loopback.live_min_peak` | 0.02 | Loopback RX tepe genligi alt siniri (0 = kapali) |
+| `cfg.loopback.clip_level` | 0.999 | Clip sayilan mutlak ornek seviyesi |
+| `cfg.loopback.clip_warn_fraction` | 0.01 | Clip uyarisi icin ornek orani esigi |
+| `cfg.loopback.max_clip_fraction` | 0.05 | Kabul icin maksimum clip orani (1 = kapali) |
 | `cfg.ids.min_tonal_frames` | 8 | IDS minimum tonlu cerceve |
 | `cfg.demo.snr_sweep` | `[12 8 4 0 -4 -8]` | Demo SNR tablosu |
 | `cfg.frames.enabled` | `false` | Faz 1 payload cerceve modu (`config(...,'frame')`) |
@@ -680,13 +705,61 @@ assert(strcmp(res.status, 'ACCEPT'));
 
 % Canli dongu (mikrofon + hoparlor)
 res = loopback_test('mode', 'live', 'duration', 5, 'play', true);
+
+% Tekrarlı saha testi: 15 ayri TX/RX, her tekrarda rastgele 4 bayt payload
+% MIN_PEAK, canli RX tepe genligi icin alt sinirdir (0 = kontrolu kapat).
+% MAX_CLIP, doygun RX icin ust sinirodur (1 = kontrolu kapat).
+res = loopback_test('mode', 'live', 'duration', 6, 'repeat', 15, ...
+                    'payload', 'random', 'fallback', false, ...
+                    'min_peak', 0.02, 'max_clip_fraction', 0.05);
+fprintf('success=%.1f%% (%d/%d), capture=%d/%d\n', ...
+        100 * res.success_rate, res.accepted_count, res.repeat, ...
+        res.capture_ok_count, res.repeat);
 ```
 
 Her kosu `out/loopback/loopback_report.json` icine su alanlari yazar:
-`mode`, `status`, `accepted`, `integrity_ok`, `payload_hex`, `sync`
-(`found`, `start_aligned`, `lock_time`), `detection`, `lead_sec`, `channel`
-ve `paths`. Konsolda insan-okur ozet basilir; `'quiet', true` ile yalnizca
-tek satir ozet alinir.
+`mode`, `status`, `accepted`, `dfa_status`, `dfa_accepted`, `capture`,
+`capture_ok`, `integrity_ok`, `payload_hex`, `sync` (`found`, `start_aligned`,
+`lock_time`), `detection`, `lead_sec`, `channel` ve `paths`. Konsolda
+insan-okur ozet basilir; `'quiet', true` ile yalnizca tek satir ozet alinir.
+
+`repeat > 1` oldugunda ust seviye rapor bir ozet olur: `repeat`, `attempts`,
+`accepted_count`, `dfa_accepted_count`, `capture_ok_count`,
+`capture_fail_count`, `capture_peaks`, `capture_clip_fractions`,
+`capture_clip_max`, `capture_clipped`, `capture_clip_fail_count`,
+`max_clip_fraction`, `dfa_status`, `dfa_reasons`, `capture_reasons`,
+`success_rate`, `payload_mode`,
+`payloads`, `trials` ve `status` (`ACCEPT` = tumu kabul, `PARTIAL` = bir kismi,
+`REJECT` = hicbiri). Her trial kendi `payload_hex`, `status`, `dfa_status`,
+`dfa_accepted`, `dfa_reason`, `dfa_alarms`, `capture` (`ok`, `peak`, `rms`, `min_peak`,
+`max_clip_fraction`, `clip_level`, `clip_fraction`, `clipped`, `reason`),
+`capture_ok`, `sync`, `detection` ve `paths` bilgisini tasir. Ilk N-1 tekrar
+`_trialNN` sonekli WAV/JSON dosyalarina, son tekrar standart `loopback_*`
+adlarina yazilir. `file` modunda `repeat` ve `random` payload desteklenmez
+(payload zaten WAV icinde sabittir).
+
+`min_peak` (varsayilan `cfg.loopback.live_min_peak = 0.02`) tum modlarda
+uygulanan bir kayit-sagligi esigidir. RX tepe genligi esigin altindaysa trial
+`accepted=false`, `status=REJECT`, `threat_level=low_level` olur; DFA'nin
+goreli esiklerle zayif artigi cozmesi bu karari degistirmez. Esigi kapatmak
+icin `'min_peak', 0` veya `MIN_PEAK=0` kullanin. Canli tekrarlarda
+`audiorecorder` bir kez olusturulup tum trial'larda yeniden kullanilir; ilk
+kayittan once `cfg.loopback.recorder_warmup_sec` kadar isinma yapilir.
+`capture.clip_fraction`, `|RX| >= cfg.loopback.clip_level` oranini gosterir;
+`capture.clipped` bu oran `cfg.loopback.clip_warn_fraction` esigini asinca
+true olur. `max_clip_fraction` (varsayilan `0.05`) hard gate'tir: clip orani
+bu degeri asarsa trial `status=REJECT`, `threat_level=saturated` olur. Bu
+kontrol `'max_clip_fraction', 1` veya `MAX_CLIP=1` ile kapatilir; asiri doygun
+kayitlar konsolda `SATURATION` notuyla gorunur.
+
+Opsiyonel Python yardimcilari (`numpy` gerekir) TX/RX kayitlarini hizlica
+karsilastirmak icin `tools/` altindadir:
+
+```bash
+python3 tools/analyze_pair.py out/loopback/loopback_tx.wav \
+    out/loopback/loopback_live.wav
+python3 tools/spectrum_time.py out/loopback/loopback_live_trial*.wav
+```
 
 `calibrate_noise`, saf gurultu uzerinde `dsp_frontend` calistirarak
 `prominence_db`, `peak_fraction` ve `tonal_snr_db` dagilimlarinin p99
@@ -713,6 +786,41 @@ Onerileri uygulamak icin `out/loopback/calibration_overrides.m` icindeki
 > `loopback_test('mode','live','duration',6,'fallback',false)` →
 > `ACCEPT`, payload `DEADBEEF`, CRC-8 OK; `cli_listen` canli kayit da ayni
 > kosulda tek satir JSON ile `ACCEPT` verdi.
+>
+> 15 tekrarlı canli kosuda USB ses cihazi bazi trial'larda resetlendi ve RX
+> neredeyse sifira dustu; DFA goreli esikleri bu artigi yine de cozdugu icin
+> eski rapor yaniltici bicimde `15/15 ACCEPT` gosterdi. Kayitlarda trial 13
+> `peak=0.0106`, trial 14 `0.0080`, final `0.0091` idi. Ayni WAV'lar yeni
+> `min_peak=0.02` kontroluyle tekrar oynatildiginda `12/15` kabul edildi;
+> uc dusuk seviyeli trial `REJECT`/`low_level` oldu. Artik her trial'in
+> `capture.peak` degeri `min_peak` ile karsilastirilir; ayni `audiorecorder`
+> nesnesinin tekrar kullanimi cihazin her trial'da yeniden acilmasini onler.
+>
+> Duzeltme sonrasi 15 tekrarli canli matris (2026-12-07): `15/15 ACCEPT`,
+> `capture=15/15`, `fallback_from=''`; 15 rastgele payload'in tamami CRC-8
+> OK. `alarm_count=12` yalnizca `frame_format_warning: N trailing burst(s)
+> after END` uyarilarindan geliyor; integrity/CRC sonucunu etkilemiyor.
+> Ancak ayni kosuda source %147 / sink %150 ile RX doygundu: tum WAV'larda
+> `peak~1.00003` ve orneklerin `%20.8-36.5`'i `>=0.999` idi. Clip tanilamasi
+> eklendikten sonra ayni kazanc ile tekrar kosuldu: `15/15 ACCEPT` gorunse
+> de `capture_clip_max=0.277` ve 15/15 trial `clipped` idi; `alarm_count=14`
+> yine yalnizca trailing-burst uyarisiydi. Bu nedenle `max_clip_fraction=0.05`
+> hard gate'i eklendi; son canli WAV'in yeni kodla replay'i `status=REJECT`,
+> `threat_level=saturated`, `clip=0.237` verdi; ayni kazanc ile yeni bir kosu
+> da `0/15 REJECT`, `threat_level=saturated` verir.
+>
+> Temiz kazanç doğrulaması (2026-12-07, source/sink %60):
+> `make loopback-live DURATION=6 REPEAT=15 PAYLOAD=random FALLBACK=0 MIN_PEAK=0.02 MAX_CLIP=0.05`
+> → `15/15 ACCEPT`, `capture=15/15`, `peak min=0.2202 max=0.2281`,
+> `capture_clip_max=0.000/0.050`, `dfa_status=ACCEPT`, `integrity=1`, `crc8=1`.
+> 15 rastgele payload'in tamamı TX dizisiyle birebir eşleşti ve CRC-8 OK;
+> `alarm_count=2` yalnızca T07/T15'teki `N trailing burst(s) after END`
+> uyarılarıydı, integrity sonucunu etkilemedi. Aynı kazançla ilk denemede
+> `12/15` alınmıştı: T09'daki aynı sembolün 2 çerçevelik tespit boşluğuyla
+> ikiye bölünmesi `lib/burst_segment.m` kısa-boşluk birleştirmesiyle düzeltildi
+> ve replay `ACCEPT` verdi; T02/T08'deki eksik semboller ise yeni temiz koşuda
+> kendiliğinden düzeldi. Bu nedenle canlı matris tek koşuyla değil, tekrarlı
+> koşu ve artefakt replay'i ile değerlendirilmelidir.
 
 ### Faz 4: headless CLI ve JSON telemetrisi
 
