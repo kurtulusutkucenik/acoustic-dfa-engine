@@ -237,6 +237,7 @@ printf(' Payload     : %s (%d bytes)\n', ...
 printf(' Frame       : %s\n', fr_enc.layout);
 printf(' Symbols     : %s (cekirdek)\n', fr_enc.symbol_string);
 printf(' TX sequence : %s (preamble dahil)\n', fr_enc.tx_symbol_string);
+printf(' SEQ / MAC   : %d / %s\n', fr_enc.sequence_number, fr_enc.mac_tag_hex);
 printf(' CRC-8 (TX)  : 0x%02X\n', fr_enc.crc8);
 
 [y_frame, meta_frame] = tx_modulator(payload_frame, cfg_frame, ...
@@ -251,8 +252,9 @@ printf(' TX : %d samples (%.3f s), WAV -> %s\n', ...
                                                 cfg_frame.output.json_frame);
 
 printf(' RX bursts   : %s\n', rpt_frame.observed_sequence);
-printf(' DFA  : status=%s | integrity=%d | crc_match=%d | threat=%s\n', ...
+printf(' DFA  : status=%s | integrity=%d | crc_match=%d | mac=%d | seq=%d | threat=%s\n', ...
        rpt_frame.status, rpt_frame.integrity_ok, rpt_frame.crc8_match, ...
+       rpt_frame.mac_match, rpt_frame.sequence_number, ...
        rpt_frame.ids.threat_level);
 printf(' RX payload  : %s (recv CRC-8 0x%02X, computed 0x%02X)\n', ...
        rpt_frame.payload_hex, rpt_frame.received_crc8, ...
@@ -266,9 +268,9 @@ printf(' JSON -> %s\n', cfg_frame.output.json_frame);
 
 % Bozulma demosu: payload sembolune sembol duzeyinde hata enjekte et.
 tampered = fr_enc.symbol_string;
-tampered(2) = 'F';
-if tampered(2) == fr_enc.symbol_string(2)
-  tampered(2) = '0';
+tampered(4) = 'F';   % ilk payload nibble (S + 2 SEQ sembolu sonrasi)
+if tampered(4) == fr_enc.symbol_string(4)
+  tampered(4) = '0';
 end
 frames_tamper = frame_frames_from_symbols(tampered, cfg_frame);
 [rpt_tamper, ~, json_tamper] = dfa_engine(frames_tamper, cfg_frame, [], ...
@@ -302,6 +304,7 @@ printf('--------------------------------------------------------------\n');
 
 cfg_sync = cfg_frame;
 cfg_sync.tx.snr_db    = 18;
+cfg_sync.frames.seq_num = 1;
 cfg_sync.plot.enabled = logical(cfg.plot.enabled);
 [y_sync, meta_sync] = tx_modulator(payload_frame, cfg_sync, ...
                                    cfg_sync.output.wav_frame_sync);

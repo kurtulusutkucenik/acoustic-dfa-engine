@@ -6,7 +6,10 @@
 >
 > **Mevcut durum (2026-12-07):** v0.1 baseline (`cf33c4c`) + Faz 1 payload
 > çerçevesi + Faz 2 preamble senkronizasyonu + Faz 3 akustik loopback ve
-> oda gürültüsü kalibrasyonu + Faz 4 headless CLI/JSON telemetrisi tamamlandı.
+> oda gürültüsü kalibrasyonu + Faz 4 headless CLI/JSON telemetrisi + Faz 5
+> saha güvenilirliği tamamlandı. **v1.6.0 (Faz 6)** ile kimlik doğrulamalı
+> çerçeve (`SEQ_NUM + HMAC-SHA-256 MAC_TAG + CRC-8`), anti-replay penceresi
+> ve kayan ring buffer/JSONL streaming dinleyici eklendi.
 > Faz 5'in 1. ve 2. adımı da tamamlandı: tekrarlı canlı test altyapısı
 > (`loopback_test` `repeat`/`random` payload + özet rapor) ve `tools/`
 > altındaki Python analiz yardımcıları hazır. 15 koşuluk ilk saha matrisinde
@@ -18,16 +21,17 @@
 > kısa tespit boşluğuyla ikiye bölünmesini birleştiren `burst_segment`
 > düzeltmesi de eklendi.
 > `make verify` → `ALL TESTS PASSED`; duyulabilir ve ultrasonik profiller
-> `ACCEPT`; çerçeve modu payload + CRC-8 bütünlük doğrulaması ile çalışıyor ve
-> 0–2 s rastgele başlangıç gecikmesinden sonra paketi otomatik yakalıyor.
+> `ACCEPT`; çerçeve modu payload + CRC-8 + HMAC bütünlük/kimlik doğrulaması
+> ile çalışıyor ve 0–2 s rastgele başlangıç gecikmesinden sonra paketi
+> otomatik yakalıyor.
 > `tools/loopback_test.m` sim/file/live modlarında aynı alıcı hattını
 > çalıştırıyor; gerçek USB mikrofon + dahili hoparlör döngüsünde
 > `ACCEPT`/`DEADBEEF`/CRC-8 OK alındı. `tools/calibrate_noise.m` oda
 > gürültüsüne göre eşik öneriyor; Monte Carlo analizi kanal bozulmalarını da
 > kapsıyor.
 > `tools/cli_listen.m` WAV veya canlı kaydı `dsp_frontend -> dfa_engine`
-> hattına verip stdout'a yalnızca tek satır `acoustic-dfa.telemetry/1.0`
-> JSON'u basıyor.
+> hattına verip normal modda tek satır JSON; `--stream` modunda her benzersiz
+> paket için tek satır JSONL üretiyor.
 
 ## Mimari Kurallar (Ajan Kısıtları)
 - **Ortam:** Yalnızca GNU Octave (9.4+) + `octave-signal` paketi. Kapalı kaynak MATLAB toolbox yasak.
@@ -91,6 +95,8 @@
 - [x] `tools/loopback_test.m` kayıt-sağlığı: canlı tekrarlarda tek `audiorecorder` yeniden kullanılıyor ve ilk kayıttan önce `recorder_warmup_sec` kadar ısınma yapılıyor. Her trial'da RX `peak`/`rms` ölçülüp `min_peak` (varsayılan `0.02`) ile karşılaştırılıyor; DFA `ACCEPT` dese bile düşük seviyeli trial `status=REJECT`, `threat_level=low_level` oluyor. `dfa_status`/`dfa_accepted` ayrı alanlarda korunuyor; `MIN_PEAK=0` kontrolü kapatıyor. Doygunluk `capture.clip_fraction`/`capture.clipped` ile raporlanıyor; `max_clip_fraction` (varsayılan `0.05`) aşılırsa trial `status=REJECT`, `threat_level=saturated` oluyor; `MAX_CLIP=1` gate'i kapatıyor.
 - [x] `tests/run_tests.m` §13: 3 tekrarlı sim + rastgele payload; trial sayısı, payload formatı, `accepted_count`, `success_rate`, `ACCEPT`, `capture_ok_count` ve JSON `trials` dizisi doğrulanıyor. Ek olarak varsayılan/override `min_peak`, 1e-3 ölçekli düşük RX WAV'ında `DFA=ACCEPT` iken `trial=REJECT`, `MIN_PEAK=0` ile kontrolün kapanması; doygun WAV'da `MAX_CLIP` reddi ve `MAX_CLIP=1` ile kapanması test ediliyor.
 - [x] `lib/burst_segment.m`: aynı sembolün 2 çerçevelik kısa tespit boşluğuyla ikiye bölünmesi tek burst'e birleştiriliyor; gerçek guard aralığı olan tekrar eden nibble'lar ayrı kalıyor (§9j). Repeat özetine `dfa_status`, `dfa_reasons`, `capture_reasons`; trial'a `dfa_reason`/`dfa_alarms` eklendi.
+- [x] `dfa_engine.m`: START sonrasında tek bir sahte burst (ör. sembol geçişinde kısa parazit) nedeniyle kayan çerçeve için CRC-8 doğrulamalı tek-burst resync eklendi. Yalnızca tam veri + CRC + END tutan benzersiz aday kabul edilir; kurtarma `frame_resync_warning` ve `resync` telemetrisiyle raporlanır. Spurious-burst, bozuk-payload ve gözlenen `...E C A...` canlı vakası için regresyon testleri eklendi.
+- [x] `tools/loopback_test.m`: canlı modda geçici `low_rx_peak`/`empty_rx` veya DFA çerçeve hatasında `cfg.loopback.live_retry_count` (varsayılan `1`) kadar retry; her deneme aynı `min_peak`/clip gate'ine tabidir, clip retry edilmez. Başarısız deneme RX/engine dosyaları `_attemptNN` sonekiyle korunur; raporda `live_attempts`, `live_retry_count`, `capture_initial`, `dfa_initial`, `resync_count` bulunur.
 - [x] Doğrulama: `make test` yeşil (`loopback repeat: trials=3 accepted=3 status=ACCEPT random=random capture=3/3`; `low-rx: dfa=ACCEPT trial=REJECT capture=0 ... | off=ACCEPT`; `clip: fraction=0.160 gate=0.050 capture_ok=0 threat=saturated | off=ACCEPT`); `make verify` → `EXIT:0`, `ALL TESTS PASSED`, duyulabilir ve ultrasonik profiller `ACCEPT`. Canlı sessiz kayıt denemesi `peak=0.0000` ile `REJECT` verdi ve ses seviyeleri değişmedi.
 
 **Adım 2 — 15 tekrarlı canlı saha matrisi (düzeltme sonrası koşuldu — 2026-12-07):**
@@ -100,7 +106,28 @@
 - [x] Artefaktlar `out/loopback/` altında; ayrıca `/tmp/loopback_live_15trial_20261207_110520/`, `/tmp/loopback_live_clipgate_20261207_111343/`, `/tmp/loopback_live_clean_20261207_112639/` (12/15, merge öncesi) ve `/tmp/loopback_live_clean15_20261207_113106/` (final 15/15) altına kopyalandı. 15 trial'ın tamamı gerçek `live` modda koştu, simülasyona fallback olmadı.
 - [x] Doygunluk bulgusu: aynı canlı koşuda source %147 / sink %150 ile RX doygun. Tüm WAV'larda `peak≈1.00003`, örneklerin `%20.8–36.5`'i `>=0.999`. Clip tanılaması eklendikten sonra aynı kazançla tekrar koşuldu: görünürde `15/15 ACCEPT`, fakat `capture_clip_max=0.277`, 15/15 trial `clipped`, `alarm_count=14` (yine yalnızca trailing burst). `max_clip_fraction=0.05` hard gate'i eklendi; son canlı WAV'ın yeni kodla replay'i `status=REJECT`, `threat_level=saturated`, `clip=0.237` verdi; aynı kazançla yeni koşu da `0/15 REJECT` verecek.
 - [x] Temiz kazanç doğrulaması (source/sink %60): `make loopback-live DURATION=6 REPEAT=15 PAYLOAD=random FALLBACK=0 MIN_PEAK=0.02 MAX_CLIP=0.05` → `15/15 ACCEPT`, `capture=15/15`, `peak 0.2202–0.2281`, `capture_clip_max=0.000/0.050`, `dfa_status=ACCEPT`, CRC-8 OK; 15 payload TX dizisiyle eşleşti. `alarm_count=2` yalnızca T07/T15 trailing-burst uyarısı. Aynı kazançla ilk koşuda `12/15` alınmıştı; T09 kısa-boşluk birleştirmesiyle replay'de `ACCEPT` oldu, T02/T08 eksik-sembol hataları yeni koşuda düzeldi.
+- [x] Retry/resync sonrası son canlı matris (2026-12-07): `15/15 ACCEPT`, `capture=15/15`, `peak 0.1127–0.1975`, `capture_clip_max=0.000/0.050`, `dfa_status=ACCEPT`, `integrity=1`, `crc8=1`. İlk trial `low_rx_peak 0.0114 < 0.0200` ile reddedildi; `live_retry_count=1` kapsamında yeniden denendi ve aynı gate ile `ACCEPT` oldu (`live_retry=1/15`, capture=1, dfa=0). Diğer 14 trial tek denemede geçti; `resync_count=0`; `alarm_count=11` yalnızca `N trailing burst(s) after END` uyarısı.
 - [x] Sonuçlar README/PLAN'a işlendi; başarı oranı protokol/eşik değişikliği gerektirmiyor. Gelecekte tekrarlanabilirlik için canlı matris birden çok koşu ve artefakt replay'i ile değerlendirilmeli.
+
+## Faz 6: Kriptografik Kimlik Doğrulama & Sürekli Dinleme (v1.6.0 — Tamamlandı, 2026-12-07)
+**Hedef:** CRC-8 taşıma bütünlüğünün üzerine paylaşılan anahtarla kimlik doğrulama, tekrar saldırısı koruması ve kesintisiz JSONL dinleme eklemek.
+
+**Kimlik doğrulama ve anti-replay:**
+- [x] `config.m`: sürüm `1.6.0`; `cfg.security.psk_hex` (varsayılan test anahtarı), `mac_bytes=2`, `anti_replay_window=64`, `anti_replay_enabled=true`; `cfg.frames.*` ve üst seviye `cfg.psk_hex`/`cfg.anti_replay_window` kısayolları eklendi.
+- [x] Çerçeve formatı `[PREAMBLE(PQP)] + [START] + [SEQ_NUM(2 sembol)] + [PAYLOAD(2N)] + [MAC_TAG(2M)] + [CRC8(2)] + [END]` olarak güncellendi. `frame_encode` SEQ/MAC alanlarını, `tx_modulator` `'seq_num'`/`'psk_hex'`/`'mac_bytes'` override'larını destekliyor.
+- [x] `lib/sha256.m`, `lib/hmac_sha256.m`, `lib/auth_tag.m`: harici/kapalı kütüphane olmadan FIPS 180-4 SHA-256 ve RFC 4231 HMAC-SHA-256; `MAC_TAG = HMAC-SHA256(PSK, SEQ_NUM || PAYLOAD)[1:mac_bytes]`.
+- [x] CRC-8 artık `SEQ_NUM || PAYLOAD || MAC_TAG` üzerinden hesaplanıyor. `dfa_engine` sırası **CRC-8 → HMAC → anti-replay**; CRC hatası `integrity_error`, HMAC hatası `auth_failed`, eski/aynı SEQ `replay_attack` alarmı ve `unauthorized` tehdidi üretiyor.
+- [x] Anti-replay: kabul edilen son `seq_num` alıcı oturumunda persistent tutulur; 1 baytlık sayaç için mod 256 farkı ve `anti_replay_window` kullanılır. Aynı/eski veya pencere dışı ileri sıra reddedilir; `info.anti_replay_reset` test/izole alıcı için sıfırlar.
+- [x] `loopback_test`: her TX denemesinde monoton `seq_num` üretir; trial/retry telemetrisine `sequence_number`, `auth_ok`, `mac_match`, `mac_tag_rx`, `replay` ve özet `auth_ok_count`/`mac_match_count`/`replay_count` eklendi.
+- [x] Tek-burst resync adayı artık CRC-8 + HMAC birlikte doğrulanıyor; sahte veya bozuk payload kurtarılamıyor.
+
+**Streaming + JSONL:**
+- [x] `tools/cli_listen.m`: `'stream',true` (veya `'mode','stream'`) kayan ring buffer; `window_sec=5.0`, `hop_sec=0.5`, `max_packets`, `jsonl_out`. Dosya modu CI dostu, canlı mod `audiorecorder` ile bloklamadan kesintisiz dinliyor.
+- [x] Her benzersiz kabul edilen `seq_num` için stdout'a tek satır JSONL (`fflush`); aynı `seq_num` tekrar basılmıyor; `jsonl_out` dosya eşliği ve hata satırı (`ok=false`) korunuyor.
+- [x] `Makefile`: `STREAM=1`, `listen-stream`, `listen-stream-live`, `STREAM_DURATION`, `STREAM_WINDOW`, `STREAM_HOP`, `STREAM_MAX` hedef/değişkenleri eklendi.
+- [x] `tests/run_tests.m`: SHA-256/HMAC referans vektörleri; yanlış PSK → `auth_failed`; aynı ve eski SEQ → `replay_attack`; iki paketli WAV'da 2 benzersiz JSONL satırı; aynı SEQ tekrarında dedupe (1 satır); `jsonl_out` dosya eşliği.
+- [x] Doğrulama: `make test` → `ALL TESTS PASSED`; `make verify` → `EXIT:0`, duyulabilir ve ultrasonik profiller `ACCEPT`; stream testinde `lines=2 seq=60/61 dedupe_lines=1 jsonl=2`.
+
 
 ---
 
@@ -112,4 +139,5 @@
 | 2026-12-07 | Faz 2 | Tamamlandı | `PQP` preamble + kayan pencere senkronizasyonu; `capture=6/6`, `make verify` yeşil. |
 | 2026-12-07 | Faz 3 | Tamamlandı | Sim/file loopback + oda gürültüsü kalibrasyonu + kanal geçişli Monte Carlo; `make verify` yeşil, CI `47710593702`/`47713130793` başarılı. Gerçek USB mikrofon + dahili hoparlör canlı döngü: `ACCEPT`, `DEADBEEF`, CRC OK; akustik birleşik tekrarlı nibble regresyonu eklendi. |
 | 2026-12-07 | Faz 4 | Tamamlandı | `cli_listen` tek satır JSON telemetrisi (file/live/auto, hata sözleşmesi, isteğe bağlı dosya çıktıları); `make verify` yeşil, CI `47711928498` başarılı; sürüm `1.5.0`; gerçek mikrofon canlı kayıt `ACCEPT`/`DEADBEEF`. |
-| 2026-12-07 | Faz 5 | Tamamlandı | Adım 1-2 tamamlandı: Python analiz araçları `tools/` altında; `loopback_test` `repeat`/`random` payload + özet `trials` raporu; `MIN_PEAK` kayıt-sağlığı ve `MAX_CLIP` doygunluk gate'i eklendi. Temiz %60 kazançla canlı matris `15/15 ACCEPT`, `capture=15/15`, `clip=0.000`, CRC-8 OK; T09 kısa-boşluk birleştirmesi replay'de doğrulandı. `make test` / `make verify` yeşil. |
+| 2026-12-07 | Faz 5 | Tamamlandı | Adım 1-2 tamamlandı: Python analiz araçları `tools/` altında; `loopback_test` `repeat`/`random` payload + özet `trials` raporu; `MIN_PEAK` kayıt-sağlığı ve `MAX_CLIP` doygunluk gate'i eklendi. Tek-burst CRC-8 resync ve canlı `live_retry_count` retry telemetrisi eklendi. Son canlı matris `15/15 ACCEPT`, `capture=15/15`, `clip=0.000`, CRC-8 OK (`live_retry=1/15`, `resync=0`); T09 kısa-boşluk birleştirmesi replay'de doğrulandı. `make test` / `make verify` yeşil. |
+| 2026-12-07 | Faz 6 / v1.6.0 | Tamamlandı | HMAC-SHA-256 kimlik doğrulama (`auth_failed`), 1 baytlık anti-replay penceresi (`replay_attack`), `[SEQ + PAYLOAD + MAC + CRC8]` çerçevesi ve kayan ring buffer/JSONL streaming (`listen-stream`, `listen-stream-live`) eklendi. `make verify` yeşil; stream testi `lines=2 seq=60/61 dedupe_lines=1 jsonl=2`. |

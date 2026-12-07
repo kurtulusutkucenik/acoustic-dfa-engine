@@ -9,6 +9,9 @@ projesi.
 > laboratuvar ve egitim ortamlarinda akustik kanal analizi ve sizinti
 > tespiti icin kullanilmalidir. Ucuncu sahislara ait sistemlerde gizli veri
 > tasima veya izinsiz sinyal enjeksiyonu yasal ve etik degildir.
+>
+> **Sürüm v1.6.0:** HMAC-SHA-256 kimlik dogrulama, 1 baytlik anti-replay
+> penceresi ve kayan pencere/JSONL streaming dinleyici eklendi.
 
 ![Audible simulation report](docs/simulation_report_audible.png)
 
@@ -30,14 +33,17 @@ projesi.
 - **DFA protokol motoru:** `q0 -> q1 -> q2 -> q3 -> q_accept` gecislerini
   isletir; gecersiz sembolde `q0`'a doner, ardisik tekrarlari debounce eder
   ve JSON durum/alarm raporu uretir.
-- **Butunluk ve tehdit sinifi:** CRC-8 mesaj parmak izi, `clear /
-  authorized / unauthorized / suspicious` IDS siniflandirmasi ve JSON alarm
-  kaydi.
-- **Over-the-air payload cercevesi (Faz 1):** `config(..., 'frame')` ile
-  16-ary (nibble) MFSK veri alfabesi ve
-  `[START] + PAYLOAD + CRC8 + [END]` cercevesi. CRC-8 hava boslugundan
-  tasinan gercek veri uzerinden hesaplanir; alicida yeniden hesaplanip
-  karsilastirilir, uyusmazlikta `integrity_error` alarmi uretilir.
+- **Butunluk, kimlik dogrulama ve tehdit sinifi (v1.6.0):** CRC-8/ATM
+  tasima butunlugu, HMAC-SHA-256 tabanli kirpilmis `MAC_TAG`, 1 baytlik
+  `SEQ_NUM` anti-replay penceresi ve `clear / authorized / unauthorized /
+  suspicious / tampered` IDS siniflandirmasi. Yanlis anahtar `auth_failed`,
+  tekrar/eski sira `replay_attack` alarmi uretir.
+- **Kimlik dogrulamali payload cercevesi (Faz 1 + v1.6.0):**
+  `config(..., 'frame')` ile 16-ary (nibble) MFSK veri alfabesi ve
+  `[SYNC] + [SEQ_NUM] + [PAYLOAD] + [MAC_TAG] + [CRC8] + [END]` cercevesi.
+  MAC, `PSK` ile `SEQ_NUM || PAYLOAD` uzerinden hesaplanir; CRC-8 ise
+  `SEQ_NUM || PAYLOAD || MAC_TAG` govdesini korur. Alici sirasi CRC-8 ->
+  HMAC -> anti-replay'dir; uyusmazlikta ilgili alarm uretilir.
 - **Preamble senkronizasyonu (Faz 2):** her paketin basina Barker-benzeri
   `P Q P` frekans preamble'i eklenir. Alici, burst dizisi uzerinde kayan
   pencere ile preamble'i arar; kilit aldiginda START'i hizalar. Boylece
@@ -66,11 +72,17 @@ projesi.
   veya mikrofon kaydindan gurultu tabanini, ton/floor oranini ve saf
   gurultudeki `prominence`/`peak_fraction` p99 degerlerini olcup
   `min_prominence_db`, `min_peak_fraction` ve `floor_margin_db` onerir.
-- **Headless CLI (Faz 4):** `tools/cli_listen.m`; WAV veya canli mikrofon
-  kaydini ayni `dsp_frontend -> dfa_engine` hattina verip stdout'a tek satir
-  `acoustic-dfa.telemetry/1.0` JSON telemetrisi basar. Hata durumunda da
-  gecerli JSON (`ok=false`) uretir; `json_out`, `wav_out` ve `report_out`
-  ile dosya ciktilari istege baglidir.
+- **Headless CLI (Faz 4 + Faz 6):** `tools/cli_listen.m`; WAV veya canli
+  mikrofon kaydini ayni `dsp_frontend -> dfa_engine` hattina verip stdout'a
+  `acoustic-dfa.telemetry/1.0` JSON telemetrisi basar. Normal modda tek
+  satir JSON; `--stream`/`'stream',true` modunda kayan ring buffer ile
+  kesintisiz dinler ve her **benzersiz** `seq_num` icin tek satir JSONL
+  yazar (`flush`). Hata durumunda da gecerli JSON (`ok=false`) uretir;
+  `json_out`, `jsonl_out`, `wav_out` ve `report_out` ile dosya ciktilari
+  istege baglidir.
+- **Saf Octave kriptografi:** `lib/sha256.m`, `lib/hmac_sha256.m` ve
+  `lib/auth_tag.m`; harici/kapali kutuphane kullanmadan FIPS 180-4 SHA-256
+  ve RFC 4231 HMAC-SHA-256. Test anahtari yalnizca egitim/CI icindir.
 - **Uctan uca simulasyon:** Gecerli mesaj, yetkisiz mesaj, yalnizca gurultu,
   SNR supurme ve bozuk kanal senaryolarini calistirir; spektrogram + DFA
   durum izi PNG uretir.
@@ -83,16 +95,16 @@ acoustic-dfa-engine/
 |-- tx_modulator.m        # MFSK TX + AWGN + WAV yazici
 |-- channel_sim.m         # Frekans/saat kaymasi, yanki, gecikme, jitter
 |-- dsp_frontend.m        # Cerceveleme + Hamming + Goertzel/FFT demodulator
-|-- dfa_engine.m          # DFA gecisleri, debounce, CRC-8, IDS, JSON raporu
+|-- dfa_engine.m          # DFA gecisleri, CRC-8, HMAC, anti-replay, IDS
 |-- main_sim.m            # Uctan uca demo ve gorsellestirme
-|-- Makefile              # test/run/ultra/analysis/loopback/calib/listen/verify/clean
+|-- Makefile              # test/run/loopback/listen(-stream)/verify/clean
 |-- LICENSE               # MIT lisansi
 |-- analysis/
 |   `-- run_analysis.m    # Monte Carlo tespit/yanlis alarm analizi
 |-- tools/
 |   |-- loopback_test.m   # Faz 3: sim/file/live akustik loopback hatti
 |   |-- calibrate_noise.m # Faz 3: oda gurultusu profili + esik onerisi
-|   |-- cli_listen.m      # Faz 4: tek satir JSON headless telemetri
+|   |-- cli_listen.m      # Faz 4/6: JSON + kayan pencere JSONL telemetri
 |   |-- analyze_pair.py   # TX/RX WAV korelasyon + spektrum karsilastirmasi
 |   `-- spectrum_time.py  # WAV zaman/frekans ozeti
 |-- lib/
@@ -100,8 +112,12 @@ acoustic-dfa-engine/
 |   |-- frame_signal.m    # Ortusen cerceveleme
 |   |-- stft_power.m      # Gorsellestirme icin STFT
 |   |-- compact_sequence.m# Run-length sembol ozeti
-|   |-- crc8.m            # CRC-8/ATM mesaj parmak izi
-|   |-- frame_encode.m    # Payload -> PREAMBLE+START+PAYLOAD+CRC8+END
+|   |-- crc8.m            # CRC-8/ATM tasima butunlugu
+|   |-- sha256.m          # Saf Octave SHA-256 (FIPS 180-4)
+|   |-- hmac_sha256.m     # Saf Octave HMAC-SHA-256 (RFC 2104/4231)
+|   |-- auth_tag.m        # HMAC(PSK, SEQ||PAYLOAD) -> kirpilmis MAC_TAG
+|   |-- frame_encode.m    # Payload -> PREAMBLE+START+SEQ+PAYLOAD+MAC+CRC+END
+|   |-- frame_config.m    # cfg.frames + ust seviye guvenlik alias cozumleyici
 |   |-- frame_frames_from_symbols.m # Testler icin yapay cerceve dizisi
 |   |-- is_frame_mode.m   # Cerceve modu algilama
 |   |-- burst_segment.m   # idle ile ayrilan sembol kosularini ayirir
@@ -201,9 +217,14 @@ make listen FILE=out/audible/tx_frame_sync.wav
 octave --no-gui \
   --eval "addpath('tools'); cli_listen('input','out/audible/tx_frame_sync.wav');"
 
-# canli mikrofon kaydi (varsayilan 4 s):
+# canli mikrofon kaydi (varsayilan 6 s; v1.6 cercevesi ~3.82 s):
 make listen-live
 make listen-live DURATION=6 PROFILE=ultrasonic
+
+# Faz 6: kayan pencere / JSONL (dosya sonuna kadar; her benzersiz seq bir satir)
+make listen-stream FILE=out/audible/tx_frame_sync.wav
+# kesintisiz canli; Ctrl-C veya STREAM_DURATION/STREAM_MAX ile durdurulur
+make listen-stream-live STREAM_DURATION=15 STREAM_MAX=3
 ```
 
 Tum dogrulama (testler + iki profil):
@@ -308,12 +329,20 @@ Ek kurallar:
   tonlari DFA'ya ulasmadan temizler.
 - **Terminal kabul:** `q_accept` durumundan sonra farkli bir sembol gelirse
   protokol ihlali sayilir, `q0`'a donulur ve alarm uretilir.
-- **CRC-8 parmak izi:** Beklenen ve gozlenen dizinin CRC-8/ATM degeri rapora
-  yazilir. Bu kriptografik bir dogrulama degil, mesaj butunlugu/denetim
-  karsilastirmasi icin bir parmak izidir.
+- **CRC-8 ve kimlik dogrulama:** Komut modunda CRC-8/ATM beklenen ve
+  gozlenen dizinin parmak izidir. Cerceve modunda CRC-8
+  `SEQ_NUM || PAYLOAD || MAC_TAG` govdesini korur; ardindan
+  `HMAC-SHA256(PSK, SEQ_NUM || PAYLOAD)` ilk `mac_bytes` bayti ile
+  karsilastirilir. Yanlis anahtar `auth_failed` alarmi ve `unauthorized`
+  tehdidi uretir.
+- **Anti-replay:** Her kabul edilen paketin `SEQ_NUM` degeri alici oturumunda
+  saklanir. Ayni veya eski (ve `anti_replay_window` disindaki) sira numarasi
+  `REJECT` edilir ve `replay_attack` alarmi uretilir. 1 baytlik sayac icin
+  mod 256 farki kullanilir; `anti_replay_window` varsayilani 64'tur.
 - **Tehdit siniflandirmasi:** `ids.threat_level`; kanal yoksa `clear`, alarmsiz
-  tamamlanan gecerli protokol `authorized`, ihlal alarmi `unauthorized`,
-  alarmli kabul veya yarim/eksik protokol `suspicious` olur. Loopback tekrar
+  tamamlanan gecerli protokol `authorized`, kimlik/anti-replay ihlali veya
+  format hatasi `unauthorized`, CRC/transport bozulmasi `tampered`, alarmli
+  kabul veya yarim/eksik protokol `suspicious` olur. Loopback tekrar
   ozetinde kayit-sagligi basarisizligi ayrica `low_level` (dusuk RX) veya
   `saturated` (doygun RX), karisik durumlar `mixed` olarak isaretlenir.
 - **Deterministiklik:** Ayni sembol dizisi ve ayni `cfg` her zaman ayni
@@ -407,9 +436,9 @@ out/loopback/                 (Faz 3)
 ```
 
 `cli_listen` varsayilan olarak dosya uretmez; yalnizca stdout'a JSON basar.
-`'json_out'`, `'wav_out'` (canli kayit) veya `'report_out'` (tam
-`dfa_engine` raporu) verilirse ilgili yollara yazar; `out/cli/` altinda
-tutulmalari onerilir.
+`'json_out'`, `'jsonl_out'` (stream), `'wav_out'` (canli kayit) veya
+`'report_out'` (tam `dfa_engine` raporu) verilirse ilgili yollara yazar;
+`out/cli/` altinda tutulmalari onerilir.
 
 `out/` altindaki ikili dosyalar `.gitignore` ile haric tutulur; her calistirmada
 yeniden uretilir. README'deki gorseller `docs/` altinda commit edilmistir.
@@ -419,7 +448,7 @@ Tipik bir kabul raporu (JSON'dan kisaltilmis):
 ```json
 {
   "protocol": "ACOUSTIC-DFA/1.1",
-  "engine_version": "1.5.0",
+  "engine_version": "1.6.0",
   "status": "ACCEPT",
   "accepted": true,
   "final_state": "q_accept",
@@ -526,12 +555,13 @@ Tum ayarlar `config.m` icinde tek yerde toplanmistir. Sik degistirilenler:
 | `cfg.analysis.channel_signal_trials` | 8 | Kanal gecisi sinyal denemesi |
 | `cfg.analysis.channel_noise_trials` | 24 | Kanal gecisi gurultu denemesi |
 | `cfg.loopback.mode` | `sim` | Varsayilan loopback modu |
-| `cfg.loopback.duration_sec` | 4.0 | Live kayit / sentetik gurultu suresi |
+| `cfg.loopback.duration_sec` | 6.0 | Live kayit suresi (v1.6 çerçevesi ~3.82 s) |
 | `cfg.loopback.lead_max_sec` | 2.0 | Sim rastgele on gecikme ust siniri |
 | `cfg.loopback.snr_db` | 8 | Sim AWGN SNR |
 | `cfg.loopback.live_snr_db` | 40 | Live hoparlor TX SNR'i |
 | `cfg.loopback.channel_enabled` | `true` | Sim modda kanal bozulmalari |
 | `cfg.loopback.recorder_warmup_sec` | 0.5 | Live recorder ilk acilis isinmasi [s] |
+| `cfg.loopback.live_retry_count` | 1 | Live gecici low RX/cerceve hatasinda ek deneme sayisi |
 | `cfg.loopback.live_min_peak` | 0.02 | Loopback RX tepe genligi alt siniri (0 = kapali) |
 | `cfg.loopback.clip_level` | 0.999 | Clip sayilan mutlak ornek seviyesi |
 | `cfg.loopback.clip_warn_fraction` | 0.01 | Clip uyarisi icin ornek orani esigi |
@@ -578,14 +608,25 @@ report = dfa_engine(sym, cfg, info);
 assert(strcmp(report.status, 'ACCEPT'));
 ```
 
-### Faz 1: over-the-air payload cercevesi
+### Faz 1 + v1.6.0: kimlik dogrulamali over-the-air payload cercevesi
 
 `config(..., 'frame')` cagrisi 20 tonlu bir fiziksel katman kurar
 (`P`/`Q` preamble + `START` + 16 veri sembolu `0-9A-F` + `END`) ve DFA'yi
-lineer bir payload/CRC zincirine cevirir. Verici, verilen ham payload'u
-kodlar ve CRC-8'i cerceveye gömer; alici payload'u tamponlayip CRC-8'i
-yeniden hesaplar. `fr.symbol_string` preamble'siz cerceve cekirdegini,
-`fr.tx_symbol_string` ise `[P Q P]` preamble'i dahil iletim dizisini verir.
+lineer bir `SEQ/PAYLOAD/MAC/CRC` zincirine cevirir. Cerceve:
+
+```text
+[PQP] + [S] + [SEQ_NUM: 2 sembol] + [PAYLOAD: 2N sembol]
+      + [MAC_TAG: 2M sembol] + [CRC8: 2 sembol] + [Z]
+```
+
+- `SEQ_NUM` 1 bayttir (2 nibble sembolu).
+- `MAC_TAG = HMAC-SHA256(PSK, SEQ_NUM || PAYLOAD)[1:cfg.frames.mac_bytes]`;
+  varsayilan `mac_bytes=2`, yani 4 sembol.
+- `CRC8 = crc8(SEQ_NUM || PAYLOAD || MAC_TAG)`; boylece baslik, veri ve MAC
+  etiketi birlikte tasima butunlugu kontrolunden gecer.
+- Alici sirasi **CRC-8 -> HMAC -> anti-replay**'dir. `CRC` hatasi
+  `integrity_error`, HMAC hatasi `auth_failed`, eski/ayni `SEQ_NUM`
+  `replay_attack` alarmi uretir.
 
 ```octave
 cfg = config('audible', '', 'frame');
@@ -594,30 +635,56 @@ cfg.tx.snr_db = 20;
 payload = uint8([0xDE 0xAD 0xBE 0xEF]);   % veya '0xDEADBEEF'
 
 % 1) Cerceveyi onceden olustur (opsiyonel; raporlama icin)
-fr = frame_encode(payload, cfg);
-disp(fr.symbol_string);   % SDEADBEEFCAZ  ([S] + 8 payload + 2 CRC + [Z])
-disp(fr.crc8);            % 202 (0xCA)
+fr = frame_encode(payload, cfg, 'seq_num', 0);
+disp(fr.symbol_string);   % S00DEADBEEFC7317EZ
+                          % S + SEQ(00) + DEADBEEF + MAC(C731) + CRC(7E) + Z
+disp(fr.mac_tag_hex);      % C731
+disp(fr.crc8);             % 126 (0x7E)
 
 % 2) Uctan uca: TX -> WAV -> DSP -> DFA
-[y, meta] = tx_modulator(payload, cfg, 'out/frame.wav');
+[y, meta] = tx_modulator(payload, cfg, 'out/frame.wav', 'seq_num', 0);
 [sym, info] = dsp_frontend(y, cfg);
 rpt = dfa_engine(sym, cfg, info);
 
 assert(rpt.integrity_ok);                 % CRC-8 tuttu
+assert(rpt.mac_match && rpt.auth_ok);     % HMAC-SHA-256 tuttu
+assert(rpt.sequence_number == 0);
 assert(strcmp(rpt.payload_hex, 'DEADBEEF'));
 disp(rpt.ids.threat_level);               % authorized
+```
+
+Yanlis anahtar veya eski/tekrar `seq_num` reddedilir:
+
+```octave
+cfg_wrong = cfg;
+cfg_wrong.frames.psk_hex = repmat('AA', 1, 32);   % yanlis PSK
+rpt = dfa_engine(sym, cfg_wrong, struct('anti_replay_reset', true));
+assert(strcmp(rpt.status, 'REJECT'));
+assert(any(strncmp(rpt.alarms, 'auth_failed', 11)));
+
+% Ayni seq_num ikinci kez -> replay_attack
+rpt2 = dfa_engine(sym, cfg, []);
+assert(strcmp(rpt2.status, 'REJECT'));
+assert(any(strncmp(rpt2.alarms, 'replay_attack', 13)));
 ```
 
 Sembol duzeyinde bozulma enjekte edildiginde DFA bunu yakalar:
 
 ```octave
 tampered = fr.symbol_string;
-tampered(2) = 'F';                        % bir payload nibble'i bozuldu
+tampered(4) = 'F';                        % ilk payload nibble'i bozuldu
 frames = frame_frames_from_symbols(tampered, cfg);
-rpt = dfa_engine(frames, cfg, []);
+rpt = dfa_engine(frames, cfg, struct('anti_replay_reset', true));
 assert(strcmp(rpt.status, 'REJECT'));
 assert(strcmp(rpt.ids.threat_level, 'tampered'));   % integrity_error
 ```
+
+Test anahtari (`cfg.security.psk_hex`) yalnizca egitim/CI icindir; sahada
+mutlaka degistirilmelidir. `cfg.psk_hex` (ust seviye), `cfg.security.psk_hex`
+ve `cfg.frames.psk_hex` alias'larindan biri degistirilebilir; `frame_config`
+degisen alani digerlerini ezmeden cozer. `anti_replay_window` (varsayilan 64)
+ayni alici oturumunda kabul edilen ileri sira araligini belirler;
+`info.anti_replay_reset` test/izole alici icin gecmisi sifirlar.
 
 Gercek akustik kayitta oda yankisi 80 ms guard'i doldurabilir; bu durumda
 ardisik ayni nibble'lar (ornek `DEADBEEF` icindeki `EE`) tek uzun burst olarak
@@ -718,25 +785,32 @@ fprintf('success=%.1f%% (%d/%d), capture=%d/%d\n', ...
 ```
 
 Her kosu `out/loopback/loopback_report.json` icine su alanlari yazar:
-`mode`, `status`, `accepted`, `dfa_status`, `dfa_accepted`, `capture`,
-`capture_ok`, `integrity_ok`, `payload_hex`, `sync` (`found`, `start_aligned`,
-`lock_time`), `detection`, `lead_sec`, `channel` ve `paths`. Konsolda
-insan-okur ozet basilir; `'quiet', true` ile yalnizca tek satir ozet alinir.
+`mode`, `status`, `accepted`, `dfa_status`, `dfa_accepted`, `capture` (`ok`,
+`peak`, `rms`, `min_peak`, `max_clip_fraction`, `clip_level`, `clip_fraction`,
+`clipped`, `reason`), `capture_ok`, `integrity_ok`, `sequence_number`,
+`auth_ok`, `mac_match`, `mac_tag_rx`, `replay`, `payload_hex`, `sync`
+(`found`, `start_aligned`, `lock_time`), `resync` (`applied`, `method`,
+`skipped_symbol`, `skipped_offset`, `candidate_count`), `detection`, `lead_sec`,
+`channel`, `live_attempts`, `live_failed_attempts`, `capture_initial`,
+`dfa_initial` ve `paths`. Konsolda insan-okur ozet basilir; `'quiet', true` ile
+yalnizca tek satir ozet alinir.
 
 `repeat > 1` oldugunda ust seviye rapor bir ozet olur: `repeat`, `attempts`,
 `accepted_count`, `dfa_accepted_count`, `capture_ok_count`,
-`capture_fail_count`, `capture_peaks`, `capture_clip_fractions`,
-`capture_clip_max`, `capture_clipped`, `capture_clip_fail_count`,
-`max_clip_fraction`, `dfa_status`, `dfa_reasons`, `capture_reasons`,
-`success_rate`, `payload_mode`,
-`payloads`, `trials` ve `status` (`ACCEPT` = tumu kabul, `PARTIAL` = bir kismi,
-`REJECT` = hicbiri). Her trial kendi `payload_hex`, `status`, `dfa_status`,
-`dfa_accepted`, `dfa_reason`, `dfa_alarms`, `capture` (`ok`, `peak`, `rms`, `min_peak`,
-`max_clip_fraction`, `clip_level`, `clip_fraction`, `clipped`, `reason`),
-`capture_ok`, `sync`, `detection` ve `paths` bilgisini tasir. Ilk N-1 tekrar
-`_trialNN` sonekli WAV/JSON dosyalarina, son tekrar standart `loopback_*`
-adlarina yazilir. `file` modunda `repeat` ve `random` payload desteklenmez
-(payload zaten WAV icinde sabittir).
+`capture_fail_count`, `live_attempts`, `live_retry_count`, `resync_count`,
+`auth_ok_count`, `mac_match_count`, `replay_count`, `sequence_numbers`,
+`capture_peaks`, `capture_clip_fractions`, `capture_clip_max`,
+`capture_clipped`, `capture_clip_fail_count`, `max_clip_fraction`, `dfa_status`,
+`dfa_reasons`, `capture_reasons`, `success_rate`, `payload_mode`, `payloads`,
+`trials` ve `status` (`ACCEPT` = tumu kabul, `PARTIAL` = bir kismi, `REJECT` =
+hicbiri). Her trial kendi `payload_hex`, `sequence_number`, `status`,
+`dfa_status`, `dfa_accepted`, `dfa_reason`, `dfa_alarms`, `auth_ok`,
+`mac_match`, `replay`, `capture`, `capture_ok`, `sync`, `resync`,
+`detection` ve `paths` bilgisini tasir. Ilk N-1 tekrar `_trialNN`
+sonekli WAV/JSON dosyalarina, son tekrar standart `loopback_*` adlarina
+yazilir. Canli bir deneme basarisiz olup yeniden denendiginde basarisiz
+denemenin RX/engine dosyalari `_attemptNN` sonekiyle korunur. `file` modunda
+`repeat` ve `random` payload desteklenmez (payload zaten WAV icinde sabittir).
 
 `min_peak` (varsayilan `cfg.loopback.live_min_peak = 0.02`) tum modlarda
 uygulanan bir kayit-sagligi esigidir. RX tepe genligi esigin altindaysa trial
@@ -744,7 +818,12 @@ uygulanan bir kayit-sagligi esigidir. RX tepe genligi esigin altindaysa trial
 goreli esiklerle zayif artigi cozmesi bu karari degistirmez. Esigi kapatmak
 icin `'min_peak', 0` veya `MIN_PEAK=0` kullanin. Canli tekrarlarda
 `audiorecorder` bir kez olusturulup tum trial'larda yeniden kullanilir; ilk
-kayittan once `cfg.loopback.recorder_warmup_sec` kadar isinma yapilir.
+kayittan once `cfg.loopback.recorder_warmup_sec` kadar isinma yapilir. Canli
+modda gecici `low_rx_peak`/`empty_rx` veya DFA cerceve hatasi icin
+`cfg.loopback.live_retry_count` (varsayilan `1`) kadar sinirli yeniden deneme
+yapilir; her deneme ayni `min_peak`/clip gate'ine tabidir ve basarisiz
+denemeler `_attemptNN` artefaktlariyla raporlanir. Clip gate'i yeniden
+denemeyle duzelmedigi icin clip hatasi retry kapsaminda degildir.
 `capture.clip_fraction`, `|RX| >= cfg.loopback.clip_level` oranini gosterir;
 `capture.clipped` bu oran `cfg.loopback.clip_warn_fraction` esigini asinca
 true olur. `max_clip_fraction` (varsayilan `0.05`) hard gate'tir: clip orani
@@ -821,6 +900,16 @@ Onerileri uygulamak icin `out/loopback/calibration_overrides.m` icindeki
 > ve replay `ACCEPT` verdi; T02/T08'deki eksik semboller ise yeni temiz koşuda
 > kendiliğinden düzeldi. Bu nedenle canlı matris tek koşuyla değil, tekrarlı
 > koşu ve artefakt replay'i ile değerlendirilmelidir.
+>
+> Son canlı doğrulama (2026-12-07, source/sink %60):
+> `make loopback-live DURATION=6 REPEAT=15 PAYLOAD=random FALLBACK=0 MIN_PEAK=0.02 MAX_CLIP=0.05`
+> → `15/15 ACCEPT`, `capture=15/15`, `peak min=0.1127 max=0.1975`,
+> `capture_clip_max=0.000/0.050`, `dfa_status=ACCEPT`, `integrity=1`, `crc8=1`.
+> İlk trial `low_rx_peak 0.0114 < 0.0200` ile reddedildi; `live_retry_count=1`
+> kapsamında aynı gate ile yeniden denendi ve `ACCEPT` oldu (`live_retry=1/15`,
+> capture retry). Diğer 14 trial tek denemede geçti. `resync_count=0`;
+> `alarm_count=11` yalnızca `N trailing burst(s) after END` uyarılarından
+> geliyor ve integrity/CRC sonucunu etkilemiyor.
 
 ### Faz 4: headless CLI ve JSON telemetrisi
 
@@ -839,25 +928,42 @@ satir** JSON basar. Insan-okur ozet, uyari veya `disp` ciktisi yoktur.
 | `'wav_out'` | `''` | Canli kaydi WAV olarak sakla |
 | `'report_out'` | `''` | Tam `dfa_engine` raporunu JSON dosyasina yaz |
 | `'fail_on_error'` | `false` | Hata JSON'u basildiktan sonra hatayi yeniden firlat |
+| `'stream'` | `false` | Kayan pencere/JSONL modu (`mode=stream` ile de acilir) |
+| `'window_sec'` | `cfg.stream.window_sec` (5.0) | Ring buffer pencere uzunlugu [s] |
+| `'hop_sec'` | `cfg.stream.hop_sec` (0.5) | Yeni pencere adimi [s] |
+| `'max_packets'` | `cfg.stream.max_packets` (0) | Benzersiz paket siniri; 0 = sinirsiz |
+| `'jsonl_out'` | `cfg.stream.jsonl_out` (`''`) | Emit edilen JSONL satirlarini dosyaya da yaz |
 
 ```bash
 make listen FILE=out/audible/tx_frame_sync.wav
 DFA_PROFILE=ultrasonic make listen FILE=out/ultrasonic/tx_frame_sync.wav
 make listen-live DURATION=6
+
+# Faz 6: kayan pencere + JSONL
+make listen-stream FILE=out/audible/tx_frame_sync.wav
+# canli, sinirsiz (Ctrl-C ile durdur); DURATION veya STREAM_MAX ile sinirlanabilir
+make listen-stream-live
+make listen-stream-live STREAM_DURATION=15 STREAM_MAX=3
+# STREAM=1 mevcut hedeflerde de stream modunu acar
+make listen FILE=out/audible/tx_frame_sync.wav STREAM=1
 ```
 
 Tipik bir basarili telemetri (tek satir; burada okunabilirlik icin
 bicimlendirildi):
 
 ```json
-{"schema":"acoustic-dfa.telemetry/1.0","engine_version":"1.5.0",
- "timestamp":"2026-12-07T01:44:00","ok":true,"mode":"file",
+{"schema":"acoustic-dfa.telemetry/1.0","engine_version":"1.6.0",
+ "timestamp":"2026-12-07T20:55:00","ok":true,"mode":"file",
  "source":"out/audible/tx_frame_sync.wav","profile":"audible",
  "sample_rate_hz":44100,"input_sample_rate_hz":44100,"resampled":false,
- "duration_sec":2.8,"status":"ACCEPT","accepted":true,
+ "duration_sec":3.82,"status":"ACCEPT","accepted":true,
  "integrity_ok":true,"crc8_match":true,"payload_hex":"DEADBEEF",
+ "sequence_number":0,"sequence_hex":"0","auth_ok":true,"mac_match":true,
+ "mac_tag_rx":"C731","mac_tag_computed":"C731",
+ "replay":{"checked":true,"detected":false,"last_accepted_seq":0,
+           "window":64,"delta":null,"reason":""},
  "threat_level":"authorized","alarm_count":0,
- "decision_reason":"valid frame: 4-byte payload, CRC-8 OK",
+ "decision_reason":"valid authenticated frame: seq=0, 4-byte payload, CRC-8/HMAC OK",
  "rx_method":"goertzel",
  "detection":{"channel_present":true,"active_frames":151,
               "total_frames":250,"active_ratio":0.604,
@@ -883,8 +989,53 @@ octave --no-gui \
   | jq -r 'select(.ok and .accepted) | .payload_hex'
 ```
 
-> **Donanim notu:** `make listen-live` gercek mikrofon ve calisan bir ses
-> sunucusu gerektirir. CI'da `make listen FILE=...` (dosya modu) kullanilir.
+> **Donanim notu:** `make listen-live` ve `make listen-stream-live` gercek
+> mikrofon ve calisan bir ses sunucusu gerektirir. CI'da
+> `make listen FILE=...` / `make listen-stream FILE=...` (dosya modu)
+> kullanilir.
+
+### Faz 6: kayan pencere ve JSONL streaming
+
+`cli_listen(..., 'stream', true)` (veya `'mode', 'stream'`) alici hattini
+kesintisiz bir ring buffer uzerinde calistirir:
+
+- Varsayilan pencere `cfg.stream.window_sec = 5.0 s`, hop `0.5 s`'dir. Bir
+  tam cerceve yaklasik `3.82 s` surdugu icin 5 s pencere tek paketi rahat
+  kapsar; `hop_sec` yeni pencere sıklığını belirler.
+- `file` modunda WAV sonuna kadar, `live` modunda `duration` (`0` = sinirsiz)
+  veya `max_packets` sinirina kadar dinler. `live` kaydi `audiorecorder` ile
+  bloklamadan alinir; yeni ornekler ring buffer'a eklenir.
+- Her kabul edilen paket icin `report.sequence_number` anahtari kullanilir.
+  Ayni `seq_num` ikinci kez **emit edilmez**; anti-replay zaten paketi
+  `replay_attack` ile reddeder.
+- Cikti her paket icin tek satir JSON'dur; her satirdan sonra `stdout`
+  `fflush` edilir. `jsonl_out` verilirse ayni satirlar dosyaya da yazilir.
+  Hata durumunda `ok=false`/`status=ERROR` satiri uretilir; sahte paket
+  basilmaz.
+- `streaming` nesnesi `source_mode`, `window_index`, `window_sec`, `hop_sec`,
+  `emitted_index`, `elapsed_sec` ve `unique_sequences` alanlarini tasir.
+
+```bash
+# Iki benzersiz paket iceren bir WAV'i JSONL olarak dinle
+make listen-stream FILE=/tmp/stream_two.wav
+
+# Ayni islevi dogrudan Octave ile:
+octave --no-gui --eval "addpath('tools'); cli_listen( ...
+  'input','/tmp/stream_two.wav','stream',true, ...
+  'window_sec',5.0,'hop_sec',0.5,'max_packets',2, ...
+  'jsonl_out','out/cli/stream.jsonl');"
+```
+
+Tipik iki satirlik cikti (her satir ayri JSONL kaydidir):
+
+```json
+{"schema":"acoustic-dfa.telemetry/1.0","mode":"stream","status":"ACCEPT",
+ "sequence_number":10,"payload_hex":"01020304","auth_ok":true,
+ "streaming":{"enabled":true,"emitted_index":1,"unique_sequences":1}}
+{"schema":"acoustic-dfa.telemetry/1.0","mode":"stream","status":"ACCEPT",
+ "sequence_number":11,"payload_hex":"05060708","auth_ok":true,
+ "streaming":{"enabled":true,"emitted_index":2,"unique_sequences":2}}
+```
 
 Yeni bir sembol/frekans eklemek icin `cfg.symbols` ile `cfg.freqs`
 uzunluklarini birlikte guncelleyin ve `cfg.band` degerini yeni tonlari
@@ -907,6 +1058,8 @@ ALL TESTS PASSED
  fft=ACCEPT | ultrasonic=ACCEPT | snr=-8dB=ACCEPT
  channel=ACCEPT | custom=ACCEPT | mc_detect=1.00/1.00 | crc8=244
  frame=ACCEPT (payload=DEADBEEF, integ=1) | tampered=REJECT | format=REJECT
+ auth: mac=1 auth=1 seq=0 | wrong-key=REJECT/1 | replay=REJECT/1
+ stream: lines=2 seq=60/61 dedupe_lines=1 jsonl=2
  sync: capture=6/6 | lock_found=1 | preamble=PQP
  loopback: sim=ACCEPT file=ACCEPT | calib_prom=11.0 | mc_channel=[1 1]
  cli: file=ACCEPT noise=IDLE error=1 | oneline=1
@@ -923,7 +1076,10 @@ senkronizasyonunu (0-2 s rastgele on gecikmede `6/6` paket yakalama, yanlis
 senkron yok, zorunlu preamble reddi), Faz 3 loopback hattini (sim + dosya
 modunda ACCEPT, JSON telemetri, kalibrasyon onerileri, kanal gecisli Monte
 Carlo), Faz 4 `cli_listen` arayuzunu (tek satir JSON, ACCEPT/IDLE/hata
-sozlesmesi, `json_out`) ve Monte Carlo fonksiyonunu kapsar.
+sozlesmesi, `json_out`) ve Faz 6 kimlik dogrulama/streaming katmanini
+(SHA-256 ve HMAC referans vektorleri, yanlis PSK -> `auth_failed`, ayni/eski
+`seq_num` -> `replay_attack`, coklu paketli WAV'da iki benzersiz JSONL satiri,
+ayni `seq_num` tekrarinda dedupe, `jsonl_out` dosya esligi) kapsar.
 
 ## Monte Carlo analizi
 

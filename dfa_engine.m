@@ -21,6 +21,12 @@ function [report, trace, json_txt] = dfa_engine(symbols, cfg, info, json_path)
 %   report    : JSON'a yazilan durum/alarm ozeti (struct)
 %   trace     : zaman ekseninde durum izi (gorsellestirme icin)
 %   json_txt  : jsonencode(report) metni
+%
+%   Cerceve modu (v1.6.0) sirasi:
+%     1) CRC-8: SEQ_NUM || PAYLOAD || MAC_TAG
+%     2) HMAC-SHA256(PSK, SEQ_NUM || PAYLOAD) ilk mac_bytes bayti
+%     3) anti-replay: son kabul edilen SEQ_NUM + cfg.frames.anti_replay_window
+%   Hatalar sirasiyla integrity_error, auth_failed, replay_attack alarmidir.
 
   if nargin < 2
     error('dfa_engine:args', 'dfa_engine(symbols, cfg) gerekli.');
@@ -288,8 +294,8 @@ end
 % Faz 1: cerceve (payload + gomulu CRC-8) degerlendiricisi ve yardimcilar
 % =======================================================================
 function [report, trace] = frame_eval(symbols, cfg, info)
-% FRAME_EVAL - Tonlu burst'lari ayirir, payload/CRC'yi cozer ve dogrular.
-  fr    = cfg.frames;
+% FRAME_EVAL - Tonlu burst'lari ayirir; SEQ/payload/MAC/CRC'yi cozer ve dogrular.
+  fr    = frame_config(cfg);
   idle  = cfg.idle_symbol;
   names = cfg.dfa.state_names;
   L     = numel(symbols);
@@ -329,18 +335,45 @@ function [report, trace] = frame_eval(symbols, cfg, info)
   end
 
   P         = fr.payload_bytes * (8 / fr.bits_per_symbol);
+  S         = fr.sequence_bytes * (8 / fr.bits_per_symbol);
+  M         = fr.mac_bytes * (8 / fr.bits_per_symbol);
   C         = fr.crc_symbols;
   start_sym = fr.start_symbol;
   end_sym   = fr.end_symbol;
   data_syms = fr.data_symbols;
+  mac_bytes = fr.mac_bytes;
+  psk_hex   = frame_psk(cfg);
 
   alarms        = {};
   structural_ok = false;
   integrity_ok  = false;
   crc_match     = false;
+  mac_match     = false;
+  auth_ok       = false;
+  replay_ok     = true;
   payload_bytes = [];
+  payload_syms  = '';
+  seq_syms      = '';
+  mac_syms      = '';
+  crc_syms      = '';
+  end_rx        = '';
+  sequence_num  = NaN;
+  received_tag  = [];
+  computed_tag  = [];
   received_crc  = NaN;
   computed_crc  = NaN;
+  replay_info   = struct('checked', false, 'detected', false, ...
+                         'last_accepted_seq', NaN, ...
+                         'window', fr.anti_replay_window, ...
+                         'delta', NaN, 'reason', '');
+
+  % Tek sembolluk sahte burst (or. E->A gecisinde olusan kisa parazit ton)
+  % cerceveyi kaydirabilir. Yalnizca CRC-8 dogrulamasi tutarsa ve aday
+  % benzersizse bir burst atlanarak yeniden senkronize edilir.
+  resync_applied       = false;
+  resync_skip_offset   = 0;
+  resync_skip_symbol   = '';
+  resync_candidate_cnt = 0;
 
   % START konumu: preamble kilidi varsa hemen ardindaki START'ta; kilit yoksa
   % geriye donuk uyum icin ilk START sembolunde.
@@ -365,7 +398,7 @@ function [report, trace] = frame_eval(symbols, cfg, info)
       s_idx = find(bursts == start_sym, 1, 'first');
     end
   end
-  need  = 1 + P + C + 1;   % START + payload + CRC + END
+  need  = 1 + S + P + M + C + 1;   % START + SEQ + payload + MAC + CRC + END
 
   if isempty(bursts)
     status      = 'IDLE';
@@ -394,47 +427,118 @@ function [report, trace] = frame_eval(symbols, cfg, info)
           'frame_format_error: incomplete frame (%d/%d after START)', avail, need);
       final_state = 2;   % q_start
     else
-      payload_syms = bursts(s_idx+1 : s_idx+P);
-      crc_syms     = bursts(s_idx+1+P : s_idx+P+C);
+      seq_syms     = bursts(s_idx+1 : s_idx+S);
+      payload_syms = bursts(s_idx+S+1 : s_idx+S+P);
+      mac_syms     = bursts(s_idx+S+P+1 : s_idx+S+P+M);
+      crc_syms     = bursts(s_idx+S+P+M+1 : s_idx+S+P+M+C);
       end_rx       = bursts(s_idx + need - 1);
 
-      if ~all(ismember(payload_syms, data_syms))
-        alarms{end+1} = 'frame_format_error: non-data symbol inside payload';
+      strict_alarm = '';
+      if ~all(ismember(seq_syms, data_syms))
+        strict_alarm = 'frame_format_error: non-data symbol inside SEQ field';
+      elseif ~all(ismember(payload_syms, data_syms))
+        strict_alarm = 'frame_format_error: non-data symbol inside payload';
+      elseif ~all(ismember(mac_syms, data_syms))
+        strict_alarm = 'frame_format_error: non-data symbol inside MAC field';
       elseif ~all(ismember(crc_syms, data_syms))
-        alarms{end+1} = 'frame_format_error: non-data symbol inside CRC field';
+        strict_alarm = 'frame_format_error: non-data symbol inside CRC field';
       elseif end_rx ~= end_sym
-        alarms{end+1} = sprintf( ...
+        strict_alarm = sprintf( ...
             'frame_format_error: expected END %c, got %c', end_sym, end_rx);
       else
         structural_ok = true;
       end
 
+      % Tek ekstra burst varsa ve CRC + HMAC bunu dogruluyorsa cerceveyi kurtar.
+      if ~structural_ok && (numel(bursts) - s_idx + 1) >= need + 1
+        [rec_seq, rec_payload, rec_mac, rec_crc, rec_end, ...
+         rec_skip_off, rec_hits] = ...
+            recover_single_extra_burst(bursts, s_idx, S, P, M, C, ...
+                                       data_syms, end_sym, psk_hex, mac_bytes);
+        resync_candidate_cnt = rec_hits;
+        if rec_hits == 1
+          seq_syms           = rec_seq;
+          payload_syms       = rec_payload;
+          mac_syms           = rec_mac;
+          crc_syms           = rec_crc;
+          end_rx             = rec_end;
+          structural_ok      = true;
+          resync_applied     = true;
+          resync_skip_offset = rec_skip_off;
+          resync_skip_symbol = bursts(s_idx + rec_skip_off);
+        end
+      end
+
+      if ~structural_ok
+        alarms{end+1} = strict_alarm;
+      elseif resync_applied
+        alarms{end+1} = sprintf( ...
+            'frame_resync_warning: skipped spurious burst %c at offset %d', ...
+            resync_skip_symbol, resync_skip_offset);
+      end
+
       if structural_ok
+        sequence_num  = nibbles_to_byte(seq_syms, data_syms);
         payload_bytes = nibbles_to_bytes(payload_syms, data_syms);
+        received_tag  = nibbles_to_bytes(mac_syms, data_syms);
         received_crc  = nibbles_to_byte(crc_syms, data_syms);
-        computed_crc  = crc8(payload_bytes);
+        computed_crc  = crc8([sequence_num, payload_bytes, received_tag]);
         crc_match     = (received_crc == computed_crc);
         if ~crc_match
           alarms{end+1} = sprintf( ...
               'integrity_error: CRC-8 mismatch (sent 0x%02X, computed 0x%02X)', ...
               received_crc, computed_crc);
+        else
+          % CRC once gecti; simdi SEQ || PAYLOAD uzerindeki HMAC'i dogrula.
+          computed_tag = auth_tag(sequence_num, payload_bytes, psk_hex, mac_bytes);
+          mac_match    = isequal(received_tag(:)', computed_tag(:)');
+          if ~mac_match
+            alarms{end+1} = sprintf( ...
+                'auth_failed: truncated HMAC mismatch (rx %s, computed %s)', ...
+                bytes_to_hex(received_tag), bytes_to_hex(computed_tag));
+          else
+            auth_ok = true;
+            [replay_ok, replay_info] = anti_replay_gate(sequence_num, cfg, info);
+            if ~replay_ok
+              alarms{end+1} = sprintf( ...
+                  'replay_attack: seq_num %d rejected (%s; last=%s, window=%d)', ...
+                  sequence_num, replay_info.reason, ...
+                  seq_text(replay_info.last_accepted_seq), ...
+                  replay_info.window);
+            end
+          end
         end
       end
 
-      trailing = numel(bursts) - (s_idx + need - 1);
+      if resync_applied
+        % Kurtarmada gercek END, tek-ekstra pencereyi kapatan burst'tir.
+        frame_end_idx = s_idx + need;
+      else
+        frame_end_idx = s_idx + need - 1;
+      end
+      trailing = numel(bursts) - frame_end_idx;
       if trailing > 0
         alarms{end+1} = sprintf( ...
             'frame_format_warning: %d trailing burst(s) after END', trailing);
       end
 
-      if structural_ok && crc_match
+      if structural_ok && crc_match && mac_match && replay_ok
         status      = 'ACCEPT';
-        reason      = sprintf('valid frame: %d-byte payload, CRC-8 OK', ...
-                              numel(payload_bytes));
+        reason      = sprintf( ...
+            'valid authenticated frame: seq=%d, %d-byte payload, CRC-8/HMAC OK', ...
+            sequence_num, numel(payload_bytes));
         final_state = cfg.dfa.accept_state;
-      elseif structural_ok
+      elseif structural_ok && ~crc_match
         status      = 'REJECT';
-        reason      = 'CRC-8 integrity check failed (payload corrupted in transit)';
+        reason      = 'CRC-8 integrity check failed (header/payload/MAC corrupted in transit)';
+        final_state = 2;
+      elseif structural_ok && ~mac_match
+        status      = 'REJECT';
+        reason      = 'authentication failed: truncated HMAC does not match PSK';
+        final_state = 2;
+      elseif structural_ok && ~replay_ok
+        status      = 'REJECT';
+        reason      = 'replay attack: sequence number is stale, duplicate or outside window';
         final_state = 2;
       else
         status      = 'REJECT';
@@ -456,11 +560,15 @@ function [report, trace] = frame_eval(symbols, cfg, info)
 
   has_integrity = any(strncmp(alarms, 'integrity_error', 15));
   has_format    = any(strncmp(alarms, 'frame_format_error', 18));
+  has_auth      = any(strncmp(alarms, 'auth_failed', 11));
+  has_replay    = any(strncmp(alarms, 'replay_attack', 13));
 
   if ~channel_present && isempty(bursts)
     threat_level = 'clear';
   elseif accepted && isempty(alarms)
     threat_level = 'authorized';
+  elseif has_auth || has_replay
+    threat_level = 'unauthorized';
   elseif has_integrity && ~has_format
     threat_level = 'tampered';
   elseif has_format || ~isempty(alarms)
@@ -475,17 +583,27 @@ function [report, trace] = frame_eval(symbols, cfg, info)
   burst_state = ones(1, numel(bursts));
   if ~isempty(s_idx)
     burst_state(s_idx) = 2;
-    for k = 1:P
+    for k = 1:S
       if (s_idx + k) <= numel(bursts)
         burst_state(s_idx + k) = 2 + k;
       end
     end
-    for k = 1:C
-      if (s_idx + P + k) <= numel(bursts)
-        burst_state(s_idx + P + k) = 2 + P + k;
+    for k = 1:P
+      if (s_idx + S + k) <= numel(bursts)
+        burst_state(s_idx + S + k) = 2 + S + k;
       end
     end
-    lastpos = s_idx + P + C + 1;
+    for k = 1:M
+      if (s_idx + S + P + k) <= numel(bursts)
+        burst_state(s_idx + S + P + k) = 2 + S + P + k;
+      end
+    end
+    for k = 1:C
+      if (s_idx + S + P + M + k) <= numel(bursts)
+        burst_state(s_idx + S + P + M + k) = 2 + S + P + M + k;
+      end
+    end
+    lastpos = s_idx + S + P + M + C + 1;
     if lastpos <= numel(bursts)
       burst_state(lastpos) = cfg.dfa.accept_state;
     end
@@ -557,12 +675,17 @@ function [report, trace] = frame_eval(symbols, cfg, info)
 
   % 4) Rapor
   ids = struct();
-  ids.channel_present = channel_present;
-  ids.protocol_status = status;
-  ids.threat_level    = threat_level;
-  ids.alarm_count     = numel(alarms);
-  ids.crc8_match      = crc_match;
-  ids.integrity_ok    = integrity_ok;
+  ids.channel_present   = channel_present;
+  ids.protocol_status   = status;
+  ids.threat_level      = threat_level;
+  ids.alarm_count       = numel(alarms);
+  ids.crc8_match        = logical(crc_match);
+  ids.integrity_ok      = logical(integrity_ok);
+  ids.mac_match         = logical(mac_match);
+  ids.auth_ok           = logical(auth_ok && replay_ok);
+  ids.replay_detected   = logical(~replay_ok);
+  ids.sequence_number   = sequence_num;
+  ids.last_accepted_seq = replay_info.last_accepted_seq;
 
   dfa_info = struct();
   dfa_info.mode          = 'frame';
@@ -594,7 +717,7 @@ function [report, trace] = frame_eval(symbols, cfg, info)
   end
 
   report = struct();
-  report.protocol       = 'ACOUSTIC-DFA-FRAME/1.1';
+  report.protocol       = 'ACOUSTIC-DFA-FRAME/1.2';
   if isfield(cfg, 'version')
     report.engine_version = cfg.version;
   end
@@ -604,32 +727,66 @@ function [report, trace] = frame_eval(symbols, cfg, info)
   report.accepted       = logical(accepted);
   report.integrity_ok   = logical(integrity_ok);
   report.structural_ok  = logical(structural_ok);
+  report.auth_ok        = logical(auth_ok && replay_ok);
+  report.mac_match      = logical(mac_match);
   report.final_state    = names{final_state};
   report.final_state_id = final_state;
   if ~isempty(preamble_pattern)
-    report.expected_sequence = sprintf('%s+%c+PAYLOAD(%d)+CRC(%d)+%c', ...
-        preamble_pattern, start_sym, P, C, end_sym);
+    report.expected_sequence = sprintf('%s+%c+SEQ(%d)+PAYLOAD(%d)+MAC(%d)+CRC(%d)+%c', ...
+        preamble_pattern, start_sym, S, P, M, C, end_sym);
   else
-    report.expected_sequence = sprintf('%c+PAYLOAD(%d)+CRC(%d)+%c', ...
-        start_sym, P, C, end_sym);
+    report.expected_sequence = sprintf('%c+SEQ(%d)+PAYLOAD(%d)+MAC(%d)+CRC(%d)+%c', ...
+        start_sym, S, P, M, C, end_sym);
   end
   report.observed_sequence = bursts;
-  report.burst_count       = numel(bursts);
-  report.frame_symbols     = symbols;
-  report.frame_count       = L;
+  report.resync          = struct('applied', logical(resync_applied), ...
+                                  'method', 'single_burst_removal_crc_hmac', ...
+                                  'skipped_symbol', resync_skip_symbol, ...
+                                  'skipped_offset', resync_skip_offset, ...
+                                  'candidate_count', resync_candidate_cnt, ...
+                                  'recovered_sequence', '');
+  if resync_applied
+    report.resync.recovered_sequence = ...
+        [start_sym, seq_syms, payload_syms, mac_syms, crc_syms, end_rx];
+  end
+  report.sequence_number    = sequence_num;
+  report.sequence_hex       = seq_text(sequence_num);
+  report.sequence_symbols   = seq_syms;
+  report.burst_count        = numel(bursts);
+  report.frame_symbols      = symbols;
+  report.frame_count        = L;
   report.tonal_symbol_count = sum(symbols ~= idle);
-  report.payload_bytes     = payload_bytes;
-  report.payload_hex       = bytes_to_hex(payload_bytes);
-  report.received_crc8     = received_crc;
-  report.computed_crc8     = computed_crc;
-  report.crc8_match        = logical(crc_match);
-  report.frame             = struct('layout', frame_layout(fr, P, C), ...
-                                    'start_symbol', start_sym, ...
-                                    'end_symbol', end_sym, ...
-                                    'preamble_pattern', preamble_pattern, ...
-                                    'n_payload_symbols', P, ...
-                                    'n_crc_symbols', C, ...
-                                    'payload_bytes', fr.payload_bytes);
+  report.payload_bytes      = payload_bytes;
+  report.payload_hex        = bytes_to_hex(payload_bytes);
+  report.mac_tag_rx         = bytes_to_hex(received_tag);
+  report.mac_tag_computed   = bytes_to_hex(computed_tag);
+  report.mac_match          = logical(mac_match);
+  report.received_crc8      = received_crc;
+  report.computed_crc8      = computed_crc;
+  report.crc8_match         = logical(crc_match);
+  report.replay             = struct('checked', logical(replay_info.checked), ...
+                                     'detected', logical(~replay_ok), ...
+                                     'last_accepted_seq', replay_info.last_accepted_seq, ...
+                                     'window', replay_info.window, ...
+                                     'delta', replay_info.delta, ...
+                                     'reason', replay_info.reason);
+  report.auth               = struct('checked', logical(structural_ok && crc_match), ...
+                                     'mac_match', logical(mac_match), ...
+                                     'auth_ok', logical(auth_ok), ...
+                                     'psk_id', psk_fingerprint(psk_hex), ...
+                                     'mac_bytes', mac_bytes, ...
+                                     'sequence_number', sequence_num);
+  report.frame              = struct('layout', frame_layout(fr, S, P, M, C), ...
+                                     'start_symbol', start_sym, ...
+                                     'end_symbol', end_sym, ...
+                                     'preamble_pattern', preamble_pattern, ...
+                                     'n_sequence_symbols', S, ...
+                                     'n_payload_symbols', P, ...
+                                     'n_mac_symbols', M, ...
+                                     'n_crc_symbols', C, ...
+                                     'payload_bytes', fr.payload_bytes, ...
+                                     'sequence_bytes', fr.sequence_bytes, ...
+                                     'mac_bytes', fr.mac_bytes);
   report.alarm_count       = numel(alarms);
   report.alarms            = alarms;
   report.decision_reason   = reason;
@@ -681,6 +838,69 @@ function value = field_default(s, name, default)
   end
 end
 
+function [seq_syms, payload_syms, mac_syms, crc_syms, end_rx, skip_off, hits] = ...
+    recover_single_extra_burst(bursts, s_idx, S, P, M, C, data_syms, end_sym, ...
+                               psk_hex, mac_bytes)
+% RECOVER_SINGLE_EXTRA_BURST - Tek sahte burst'i CRC + HMAC ile dogrular.
+%
+%   Alici bazen sembol gecisinde kisa bir parazit tonu ayri burst olarak
+%   tespit eder. Bu durumda cerceve bir sembol kaymis olur. Burada START
+%   sonrasi (S+P+M+C+1)+1 burst'lik pencerede tek bir burst atanarak adaylar
+%   denenir; yalnizca SEQ + payload + MAC + CRC-8 + END tamamen tutan ve HMAC
+%   dogrulayan benzersiz aday kabul edilir. Boylece bozuk veya sahte payload
+%   sessizce kabul edilmez.
+  seq_syms     = '';
+  payload_syms = '';
+  mac_syms     = '';
+  crc_syms     = '';
+  end_rx       = '';
+  skip_off     = 0;
+  hits         = 0;
+
+  span  = S + P + M + C + 1;  % START sonrasi gecerli cerceve uzunlugu
+  first = s_idx + 1;
+  last  = s_idx + span + 1;   % tek ekstra burst'lu pencere
+  if first < 1 || last > numel(bursts)
+    return;
+  end
+
+  seq = bursts(first:last);
+  for off = 1:numel(seq)
+    cand = [seq(1:off-1), seq(off+1:end)];
+    q = cand(1:S);
+    p = cand(S+1:S+P);
+    m = cand(S+P+1:S+P+M);
+    r = cand(S+P+M+1:S+P+M+C);
+    e = cand(end);
+
+    if ~all(ismember(q, data_syms)) || ...
+       ~all(ismember(p, data_syms)) || ...
+       ~all(ismember(m, data_syms)) || ...
+       ~all(ismember(r, data_syms)) || e ~= end_sym
+      continue;
+    end
+
+    seq_byte = nibbles_to_byte(q, data_syms);
+    bytes    = nibbles_to_bytes(p, data_syms);
+    rx_tag   = nibbles_to_bytes(m, data_syms);
+    rx_crc   = nibbles_to_byte(r, data_syms);
+    calc_tag = auth_tag(seq_byte, bytes, psk_hex, mac_bytes);
+
+    if rx_crc == crc8([seq_byte, bytes, rx_tag]) && ...
+       isequal(rx_tag(:)', calc_tag(:)')
+      hits = hits + 1;
+      if hits == 1
+        seq_syms     = q;
+        payload_syms = p;
+        mac_syms     = m;
+        crc_syms     = r;
+        end_rx       = e;
+        skip_off     = off;
+      end
+    end
+  end
+end
+
 function bytes = nibbles_to_bytes(syms, data_syms)
 % NIBBLES_TO_BYTES - Veri sembollerini (ciftler halinde) baytlara cevirir.
   v = syms_to_values(syms, data_syms);
@@ -725,17 +945,146 @@ function hex = bytes_to_hex(bytes)
   end
 end
 
-function s = frame_layout(fr, P, C)
+function s = frame_layout(fr, S, P, M, C)
 % FRAME_LAYOUT - Insan-okur cerceve tanimi (preamble varsa dahil edilir).
   if isfield(fr, 'preamble_pattern') && ~isempty(fr.preamble_pattern)
-    s = sprintf('[%s] + [%c] + PAYLOAD(%d sembol) + CRC8(%d sembol) + [%c]', ...
-                upper(char(fr.preamble_pattern)), fr.start_symbol, P, C, ...
+    s = sprintf(['[%s] + [%c] + SEQ(%d sembol) + PAYLOAD(%d sembol) + ' ...
+                 'MAC(%d sembol) + CRC8(%d sembol) + [%c]'], ...
+                upper(char(fr.preamble_pattern)), fr.start_symbol, S, P, M, C, ...
                 fr.end_symbol);
   else
-    s = sprintf('[%c] + PAYLOAD(%d sembol) + CRC8(%d sembol) + [%c]', ...
-                fr.start_symbol, P, C, fr.end_symbol);
+    s = sprintf(['[%c] + SEQ(%d sembol) + PAYLOAD(%d sembol) + ' ...
+                 'MAC(%d sembol) + CRC8(%d sembol) + [%c]'], ...
+                fr.start_symbol, S, P, M, C, fr.end_symbol);
   end
 end
+
+function psk = frame_psk(cfg)
+% FRAME_PSK - Alicinin kullanacagi paylasilan anahtari guvenli sekilde okur.
+  psk = '';
+  try
+    fr = frame_config(cfg);
+    if isfield(fr, 'psk_hex') && ~isempty(fr.psk_hex)
+      psk = fr.psk_hex;
+    end
+  catch
+  end
+  if isempty(psk) && isfield(cfg, 'frames') && isfield(cfg.frames, 'psk_hex') && ...
+     ~isempty(cfg.frames.psk_hex)
+    psk = cfg.frames.psk_hex;
+  end
+  if isempty(psk) && isfield(cfg, 'psk_hex') && ~isempty(cfg.psk_hex)
+    psk = cfg.psk_hex;
+  end
+  if isempty(psk) && isfield(cfg, 'security') && isfield(cfg.security, 'psk_hex')
+    psk = cfg.security.psk_hex;
+  end
+  if isempty(psk)
+    error('dfa_engine:psk', 'cfg.frames.psk_hex tanimli olmali.');
+  end
+  psk = char(psk);
+end
+
+function fp = psk_fingerprint(psk_hex)
+% PSK_FINGERPRINT - Anahtari aciga cikarmayan kisa kimlik (ilk 4 bayt).
+  digest = sha256(lower(char(psk_hex)));
+  fp = bytes_to_hex(digest(1:4));
+end
+
+function s = seq_text(seq_num)
+% SEQ_TEXT - seq_num telemetrisi icin kararli metin.
+  if isempty(seq_num) || ~isfinite(seq_num)
+    s = '';
+  else
+    s = sprintf('%d', double(seq_num));
+  end
+end
+
+function [allowed, info] = anti_replay_gate(seq_num, cfg, info)
+% ANTI_REPLAY_GATE - Son kabul edilen sira numarasina gore replay kontrolu.
+%
+%   Ayni pencerede gelen eski/ayni seq_num reddedilir. 1 baytlik sayac
+%   sarmasina izin vermek icin fark mod 256 hesaplanir: 1..window arasi
+%   ileri sayilir; 0 (duplicate) veya window'dan buyuk fark (stale/out of
+%   window) replay olarak isaretlenir. Kabul edilen sira hemen commit edilir.
+%
+%   Durum surec icinde persistent tutulur. Test/izole alici icin
+%   info.anti_replay_reset=true ile bu anahtarin gecmisi sifirlanir;
+%   info.anti_replay_reset_all=true tum oturumlari temizler.
+  persistent keys
+  persistent last_seqs
+
+  if isempty(keys)
+    keys = {};
+    last_seqs = [];
+  end
+
+  fr = frame_config(cfg);
+  window = double(fr.anti_replay_window);
+  if isfield(fr, 'anti_replay_id') && ~isempty(fr.anti_replay_id)
+    key = char(fr.anti_replay_id);
+  else
+    key = sprintf('%s|%s|%d', cfg.profile, upper(frame_psk(cfg)), window);
+  end
+
+  reset_all = false;
+  reset_one = false;
+  if isstruct(info)
+    reset_all = field_default(info, 'anti_replay_reset_all', false);
+    reset_one = field_default(info, 'anti_replay_reset', false);
+  end
+  if reset_all
+    keys = {};
+    last_seqs = [];
+  end
+  idx = find(strcmp(keys, key), 1);
+  if isempty(idx)
+    keys{end+1} = key; %#ok<AGROW>
+    last_seqs(end+1) = NaN; %#ok<AGROW>
+    idx = numel(keys);
+  elseif reset_one
+    last_seqs(idx) = NaN;
+  end
+
+  info = struct();
+  info.checked = logical(fr.anti_replay_enabled);
+  info.detected = false;
+  info.last_accepted_seq = last_seqs(idx);
+  info.window = window;
+  info.delta = NaN;
+  info.reason = '';
+  allowed = true;
+
+  if ~fr.anti_replay_enabled
+    info.reason = 'disabled';
+    return;
+  end
+
+  last = last_seqs(idx);
+  if isfinite(last)
+    delta = mod(double(seq_num) - double(last), 256);
+    info.delta = delta;
+    if delta == 0
+      allowed = false;
+      info.detected = true;
+      info.reason = 'duplicate seq_num';
+      return;
+    elseif delta > window
+      allowed = false;
+      info.detected = true;
+      if delta >= 128
+        info.reason = 'stale seq_num (older than last accepted)';
+      else
+        info.reason = 'seq_num outside forward anti-replay window';
+      end
+      return;
+    end
+  end
+
+  last_seqs(idx) = double(seq_num);
+  info.last_accepted_seq = double(seq_num);
+end
+
 
 function write_json(json_path, json_txt)
 % WRITE_JSON - Opsiyonel JSON rapor dosyasini yazar.

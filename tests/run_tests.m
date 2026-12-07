@@ -53,6 +53,21 @@ P = goertzel_power(tone, [1000, 1200], fs_t);
 assert(P(1) > 100 * P(2));
 assert(strcmp(compact_sequence('SSSNAA'), 'S x3 | N x1 | A x2'));
 
+% SHA-256 / HMAC-SHA-256 referans vektorleri (FIPS 180-4 / RFC 4231)
+sha_hex = @(x) lower(reshape(dec2hex(sha256(x), 2)', 1, []));
+assert(strcmp(sha_hex('abc'), ...
+  'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'));
+assert(strcmp(sha_hex(''), ...
+  'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'));
+hmac_hex = @(k, m) lower(reshape(dec2hex(hmac_sha256(k, m), 2)', 1, []));
+assert(strcmp(hmac_hex(repmat(uint8(11), 1, 20), 'Hi There'), ...
+  'b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7'));
+assert(strcmp(hmac_hex('Jefe', 'what do ya want for nothing?'), ...
+  '5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843'));
+test_tag = auth_tag(7, uint8([222 173 190 239]), ...
+                    '00112233445566778899AABBCCDDEEFF', 2);
+assert(isequal(size(test_tag), [1, 2]));
+
 % ---------------------------------------------------------------------
 % 3. Uctan uca nominal senaryo (WAV round-trip + JSON)
 % ---------------------------------------------------------------------
@@ -234,14 +249,20 @@ assert(strcmp(cfg_f.frames.alphabet(2), cfg_f.frames.preamble_symbols(2)));
 assert(strcmp(cfg_f.frames.alphabet(3), cfg_f.frames.start_symbol));
 assert(strcmp(cfg_f.frames.alphabet(end), cfg_f.frames.end_symbol));
 
-% 9a. Kodlama: preamble + bayt -> nibble -> sembol + CRC-8
+% 9a. Kodlama: preamble + SEQ + bayt -> nibble + MAC_TAG + CRC-8
 payload = uint8([0xDE 0xAD 0xBE 0xEF]);
 fr_enc  = frame_encode(payload, cfg_f);
-assert(fr_enc.crc8 == crc8(payload));
-assert(numel(fr_enc.symbol_string) == 1 + 2*numel(payload) + 2 + 1);
+assert(fr_enc.sequence_number == 0);
+assert(strcmp(fr_enc.mac_tag_hex, ...
+       sprintf('%02X%02X', fr_enc.mac_tag(1), fr_enc.mac_tag(2))));
+assert(fr_enc.crc8 == crc8([uint8(fr_enc.sequence_number), payload(:)', ...
+                           fr_enc.mac_tag(:)']));
+assert(numel(fr_enc.symbol_string) == 1 + 2 + 2*numel(payload) + 4 + 2 + 1);
 assert(fr_enc.symbol_string(1) == cfg_f.frames.start_symbol);
 assert(fr_enc.symbol_string(end) == cfg_f.frames.end_symbol);
+assert(numel(fr_enc.sequence_symbols) == 2);
 assert(numel(fr_enc.payload_symbols) == 8);
+assert(numel(fr_enc.mac_symbols) == 4);
 assert(all(ismember(fr_enc.payload_symbols, cfg_f.frames.data_symbols)));
 % Faz 2: iletim dizisi preamble ile baslar, cekirdek degismez.
 assert(strcmp(fr_enc.preamble_string, cfg_f.frames.preamble_pattern));
@@ -257,12 +278,16 @@ assert(strcmp(meta_f.mode, 'frame'));
 assert(meta_f.frame.crc8 == fr_enc.crc8);
 
 [sym_f, info_f] = dsp_frontend(wav_f, cfg_f);
+info_f.anti_replay_reset = true;
 [rpt_f, trc_f] = dfa_engine(sym_f, cfg_f, info_f, fullfile(tmpdir, 'frame.json'));
 assert(strcmp(rpt_f.status, 'ACCEPT'));
 assert(rpt_f.accepted);
 assert(rpt_f.integrity_ok);
 assert(rpt_f.structural_ok);
 assert(rpt_f.crc8_match);
+assert(rpt_f.mac_match);
+assert(rpt_f.auth_ok);
+assert(rpt_f.sequence_number == 0);
 assert(rpt_f.alarm_count == 0);
 assert(isequal(rpt_f.payload_bytes(:), double(payload(:))));
 assert(strcmp(rpt_f.payload_hex, 'DEADBEEF'));
@@ -281,16 +306,60 @@ assert(rpt_f.sync.start_aligned);
 Rf = jsondecode(fileread(fullfile(tmpdir, 'frame.json')));
 assert(Rf.accepted == true);
 assert(Rf.integrity_ok == true);
+assert(Rf.auth_ok == true);
+assert(Rf.sequence_number == 0);
 assert(strcmp(Rf.payload_hex, 'DEADBEEF'));
 assert(Rf.sync.found == true);
 assert(Rf.sync.start_aligned == true);
 
+% 9b-auth. Yanlis PSK: CRC gecer, HMAC dusar -> auth_failed/unauthorized
+cfg_wrong = cfg_f;
+cfg_wrong.frames.psk_hex = ...
+    'FFEEDDCCBBAA99887766554433221100FFEEDDCCBBAA99887766554433221100';
+info_wrong = struct('anti_replay_reset', true);
+[rpt_wrong, ~] = dfa_engine(frame_frames_from_symbols(fr_enc.symbol_string, ...
+                          cfg_f), cfg_wrong, info_wrong);
+assert(strcmp(rpt_wrong.status, 'REJECT'));
+assert(rpt_wrong.integrity_ok);
+assert(~rpt_wrong.mac_match);
+assert(~rpt_wrong.auth_ok);
+assert(strcmp(rpt_wrong.ids.threat_level, 'unauthorized'));
+assert(any(strncmp(rpt_wrong.alarms, 'auth_failed', 11)));
+
+% 9b-replay. Ayni seq_num ikinci kez gelirse replay_attack
+cfg_ar = cfg_f;
+cfg_ar.frames.anti_replay_id = 'test-anti-replay';
+cfg_ar.frames.seq_num = 50;
+fr_ar = frame_encode(payload, cfg_ar);
+ar_syms = frame_frames_from_symbols(fr_ar.symbol_string, cfg_ar);
+info_ar = struct('anti_replay_reset', true);
+[rpt_ar1, ~] = dfa_engine(ar_syms, cfg_ar, info_ar);
+assert(strcmp(rpt_ar1.status, 'ACCEPT'));
+assert(~rpt_ar1.replay.detected);
+[rpt_ar2, ~] = dfa_engine(ar_syms, cfg_ar, []);
+assert(strcmp(rpt_ar2.status, 'REJECT'));
+assert(rpt_ar2.integrity_ok && rpt_ar2.mac_match);
+assert(rpt_ar2.replay.detected);
+assert(strcmp(rpt_ar2.ids.threat_level, 'unauthorized'));
+assert(any(strncmp(rpt_ar2.alarms, 'replay_attack', 13)));
+assert(rpt_ar2.replay.last_accepted_seq == 50);
+
+% Eski seq_num de replay sayilir.
+cfg_ar.frames.seq_num = 49;
+fr_old = frame_encode(payload, cfg_ar);
+[rpt_old, ~] = dfa_engine(frame_frames_from_symbols(fr_old.symbol_string, ...
+                         cfg_ar), cfg_ar, []);
+assert(strcmp(rpt_old.status, 'REJECT'));
+assert(rpt_old.replay.detected);
+assert(any(strncmp(rpt_old.alarms, 'replay_attack', 13)));
+
 % 9c. Tekrar eden nibble'lar (11 22 33 44) kaybolmamali (burst segmentasyonu)
 p_rep = uint8([0x11 0x22 0x33 0x44]);
 fr_rep = frame_encode(p_rep, cfg_f);
-assert(numel(fr_rep.symbol_string) == 1 + 8 + 2 + 1);
+assert(numel(fr_rep.symbol_string) == 1 + 2 + 8 + 4 + 2 + 1);
 [y_rep, ~] = tx_modulator(p_rep, cfg_f);
 [sym_rep, info_rep] = dsp_frontend(y_rep, cfg_f);
+info_rep.anti_replay_reset = true;
 [rpt_rep, ~] = dfa_engine(sym_rep, cfg_f, info_rep);
 assert(strcmp(rpt_rep.status, 'ACCEPT'));
 assert(strcmp(rpt_rep.payload_hex, '11223344'));
@@ -298,9 +367,9 @@ assert(strcmp(rpt_rep.payload_hex, '11223344'));
 % 9d. Sembol bozulmasi (payload nibble degisimi) -> integrity_error
 clean_bursts = fr_enc.symbol_string;
 tampered = clean_bursts;
-tampered(2) = 'F';
-if tampered(2) == clean_bursts(2)
-  tampered(2) = '0';
+tampered(4) = 'F';   % ilk payload nibble (S + SEQ sonrasi)
+if tampered(4) == clean_bursts(4)
+  tampered(4) = '0';
 end
 frames_t = frame_frames_from_symbols(tampered, cfg_f);
 [rpt_t, ~] = dfa_engine(frames_t, cfg_f, []);
@@ -321,9 +390,12 @@ assert(any(strncmp(rpt_b2.alarms, 'frame_format_error', 18)));
 
 % 9f. Bozulmamis yapay cerceve -> ACCEPT (fiziksel katman atlanir)
 frames_ok = frame_frames_from_symbols(clean_bursts, cfg_f);
-[rpt_ok, trc_ok] = dfa_engine(frames_ok, cfg_f, []);
+info_ok = struct('anti_replay_reset', true);
+[rpt_ok, trc_ok] = dfa_engine(frames_ok, cfg_f, info_ok);
 assert(strcmp(rpt_ok.status, 'ACCEPT'));
 assert(rpt_ok.integrity_ok);
+assert(rpt_ok.auth_ok);
+assert(isfield(rpt_ok, 'resync') && ~rpt_ok.resync.applied);
 assert(strcmp(trc_ok.state_names{end}, ...
        cfg_f.dfa.state_names{cfg_f.dfa.accept_state}));
 
@@ -344,6 +416,7 @@ assert(n_false_accept == 0);
 % 9h. Kanal bozulmalari (frekans/saat kaymasi + yanki) altinda butunluk korunur
 cfg_fc = cfg_f;
 cfg_fc.tx.snr_db = 20;
+cfg_fc.frames.seq_num = 30;
 [y_fc, ~] = tx_modulator(payload, cfg_fc);
 cfg_fc.channel.enabled        = true;
 cfg_fc.channel.freq_offset_hz = 15;
@@ -365,6 +438,7 @@ assert(strcmp(rpt_fc.payload_hex, 'DEADBEEF'));
 % doldurur; iki ayni sembol (DEADBEEF icindeki 'EE') tek kosuya birlesir.
 % burst_segment cfg.tx periyoduna gore uzun kosuyu yeniden bolmelidir.
 p_ee = uint8([0xDE 0xAD 0xBE 0xEF]);
+cfg_f.frames.seq_num = 31;
 fr_ee = frame_encode(p_ee, cfg_f);
 merged = '';
 for k = 1:numel(fr_ee.tx_symbol_string)
@@ -390,6 +464,51 @@ far_split = [repmat('5', 1, 5), repmat(cfg_f.idle_symbol, 1, 4), ...
 [b_far, ~, ~] = burst_segment(far_split, cfg_f.idle_symbol, cfg_f);
 assert(strcmp(b_far, '55'));
 
+% 9k. Cerceve icinde tek sahte burst: CRC+HMAC dogruluyorsa yeniden senkronize et.
+cfg_f.frames.seq_num = 32;
+fr_re = frame_encode(payload, cfg_f);
+clean_bursts = fr_re.symbol_string;
+spurious = [clean_bursts(1:4), 'C', clean_bursts(5:end)];
+frames_sp = frame_frames_from_symbols(spurious, cfg_f);
+[rpt_sp, ~] = dfa_engine(frames_sp, cfg_f, []);
+assert(strcmp(rpt_sp.status, 'ACCEPT'));
+assert(rpt_sp.integrity_ok && rpt_sp.crc8_match);
+assert(strcmp(rpt_sp.payload_hex, 'DEADBEEF'));
+assert(rpt_sp.resync.applied);
+assert(rpt_sp.resync.candidate_count == 1);
+assert(strcmp(rpt_sp.resync.skipped_symbol, 'C'));
+assert(strcmp(rpt_sp.resync.recovered_sequence, clean_bursts));
+assert(rpt_sp.alarm_count == 1);
+assert(any(strncmp(rpt_sp.alarms, 'frame_resync_warning', 20)));
+
+% 9l. Sahte burst + bozuk payload: CRC tutmadigi icin kurtarma yapilmamali.
+corrupt = spurious;
+if corrupt(6) == '0'
+  corrupt(6) = '1';
+else
+  corrupt(6) = '0';
+end
+frames_c = frame_frames_from_symbols(corrupt, cfg_f);
+[rpt_c, ~] = dfa_engine(frames_c, cfg_f, []);
+assert(strcmp(rpt_c.status, 'REJECT'));
+assert(~rpt_c.integrity_ok);
+assert(~rpt_c.resync.applied);
+assert(rpt_c.resync.candidate_count == 0);
+assert(any(strncmp(rpt_c.alarms, 'frame_format_error', 18)));
+
+% 9m. Gercek canli hatada gorulen '...E C A...' ekstra burst regresyonu.
+cfg_f.frames.seq_num = 33;
+fr_eca0 = frame_encode(payload, cfg_f);
+obs_base = fr_eca0.symbol_string;
+obs_e_c_a = [fr_eca0.preamble_string, obs_base(1:4), 'C', obs_base(5:end)];
+frames_eca = frame_frames_from_symbols(obs_e_c_a, cfg_f);
+[rpt_eca, ~] = dfa_engine(frames_eca, cfg_f, []);
+assert(strcmp(rpt_eca.status, 'ACCEPT'));
+assert(strcmp(rpt_eca.payload_hex, 'DEADBEEF'));
+assert(rpt_eca.resync.applied);
+assert(strcmp(rpt_eca.resync.skipped_symbol, 'C'));
+assert(strcmp(rpt_eca.resync.recovered_sequence, obs_base));
+
 % ---------------------------------------------------------------------
 % 10. Faz 2: preamble senkronizasyonu + rastgele baslangic gecikmesi
 % ---------------------------------------------------------------------
@@ -408,8 +527,9 @@ assert(strcmp(sync_s.bursts(sync_s.start_burst_index), ...
 % 10b. Rastgele 0-2 s on gecikme: %100 paket yakalama
 cfg_sync = cfg_f;
 cfg_sync.tx.snr_db = 18;
+cfg_sync.frames.seq_num = 40;
 [y_sync_tx, meta_sync_tx] = tx_modulator(payload, cfg_sync);
-assert(strcmp(meta_sync_tx.symbols, fr_enc.tx_symbol_string));
+assert(strcmp(meta_sync_tx.symbols, frame_encode(payload, cfg_sync).tx_symbol_string));
 
 delay_grid = [0.0 0.3 0.75 1.2 1.6 2.0];
 n_capture  = 0;
@@ -422,6 +542,7 @@ for t = 1:numel(delay_grid)
   y_del = [lead; y_sync_tx];
 
   [sym_d, info_d] = dsp_frontend(y_del, cfg_sync);
+  info_d.anti_replay_reset = true;
   [rpt_d, ~] = dfa_engine(sym_d, cfg_sync, info_d);
 
   assert(strcmp(rpt_d.status, 'ACCEPT'));
@@ -465,6 +586,9 @@ res_lb = loopback_test('mode', 'sim', 'profile', 'audible', ...
 assert(strcmp(res_lb.status, 'ACCEPT'));
 assert(res_lb.accepted);
 assert(res_lb.integrity_ok);
+assert(res_lb.auth_ok);
+assert(res_lb.mac_match);
+assert(isfinite(res_lb.sequence_number));
 assert(strcmp(res_lb.payload_hex, 'DEADBEEF'));
 assert(res_lb.sync.found);
 assert(res_lb.sync.start_aligned);
@@ -482,6 +606,8 @@ res_lbf = loopback_test('mode', 'file', 'input', res_lb.paths.wav_rx, ...
                         'quiet', true);
 assert(strcmp(res_lbf.status, 'ACCEPT'));
 assert(res_lbf.integrity_ok);
+assert(res_lbf.auth_ok);
+assert(res_lbf.mac_match);
 
 % 11c. Oda gurultusu kalibrasyonu: oneriler mevcut esikten dusuk olamaz
 cal_n = calibrate_noise('profile', 'audible', 'duration', 2.0, ...
@@ -522,6 +648,8 @@ assert(strcmp(C_cli.engine_version, cfg.version));
 assert(strcmp(C_cli.mode, 'file'));
 assert(strcmp(C_cli.status, 'ACCEPT'));
 assert(C_cli.accepted && C_cli.integrity_ok && C_cli.crc8_match);
+assert(C_cli.auth_ok && C_cli.mac_match);
+assert(isfinite(C_cli.sequence_number));
 assert(strcmp(C_cli.payload_hex, 'DEADBEEF'));
 assert(C_cli.sync.found && C_cli.sync.start_aligned);
 assert(C_cli.detection.channel_present);
@@ -531,6 +659,7 @@ assert(isequal(C_cli.detection.band_hz(:), cfg_cli.band(:)));
 assert(C_cli.duration_sec > 0);
 C_cli_file = jsondecode(fileread(fullfile(tmpdir, 'cli.json')));
 assert(strcmp(C_cli_file.status, 'ACCEPT'));
+assert(C_cli_file.auth_ok == true);
 assert(strcmp(C_cli_file.payload_hex, 'DEADBEEF'));
 
 % 12b. Yalnizca gurultu: tek satir JSON, IDLE, yanlis kabul yok
@@ -556,6 +685,52 @@ assert(~isempty(C_err.error));
 assert(~C_err.accepted);
 
 % ---------------------------------------------------------------------
+% 12d. Faz 6: kayan pencere streaming + JSONL + seq dedupe
+% ---------------------------------------------------------------------
+cfg_st = config('audible', '', 'frame');
+cfg_st.tx.snr_db = 20;
+[y_st1, ~] = tx_modulator(uint8([1 2 3 4]), cfg_st, 'seq_num', 60);
+[y_st2, ~] = tx_modulator(uint8([5 6 7 8]), cfg_st, 'seq_num', 61);
+st_gap = round(0.2 * cfg_st.fs);
+wav_st = fullfile(tmpdir, 'stream_two.wav');
+audiowrite(wav_st, [y_st1; zeros(st_gap, 1); y_st2], cfg_st.fs);
+jsonl_st = fullfile(tmpdir, 'stream_two.jsonl');
+
+st_cmd = sprintf(['cli_listen(''input'',''%s'',''stream'',true,' ...
+                  '''window_sec'',5.0,''hop_sec'',0.5,' ...
+                  '''max_packets'',2,''jsonl_out'',''%s'');'], ...
+                 wav_st, jsonl_st);
+st_out = evalc(st_cmd);
+st_out = strtrim(st_out);
+st_lines = strsplit(st_out, sprintf('\n'));
+assert(numel(st_lines) == 2);
+assert(isempty(strfind(st_out, sprintf('\n\n'))));
+C_st1 = jsondecode(st_lines{1});
+C_st2 = jsondecode(st_lines{2});
+assert(C_st1.streaming.enabled && C_st2.streaming.enabled);
+assert(strcmp(C_st1.mode, 'stream') && strcmp(C_st2.mode, 'stream'));
+assert(C_st1.sequence_number == 60 && C_st2.sequence_number == 61);
+assert(strcmp(C_st1.payload_hex, '01020304'));
+assert(strcmp(C_st2.payload_hex, '05060708'));
+assert(C_st1.auth_ok && C_st2.auth_ok);
+assert(C_st1.mac_match && C_st2.mac_match);
+assert(C_st2.streaming.emitted_index == 2);
+st_file_lines = strsplit(strtrim(fileread(jsonl_st)), sprintf('\n'));
+assert(numel(st_file_lines) == 2);
+
+% Ayni seq_num tekrar eden WAV: yalnizca bir benzersiz satir emit edilmeli.
+wav_dup = fullfile(tmpdir, 'stream_dup.wav');
+audiowrite(wav_dup, [y_st1; zeros(st_gap, 1); y_st1], cfg_st.fs);
+st_dup_out = evalc(sprintf(['cli_listen(''input'',''%s'',''stream'',true,' ...
+                            '''window_sec'',5.0,''hop_sec'',0.5,' ...
+                            '''max_packets'',2);'], wav_dup));
+st_dup_lines = strsplit(strtrim(st_dup_out), sprintf('\n'));
+assert(numel(st_dup_lines) == 1);
+C_dup = jsondecode(st_dup_lines{1});
+assert(C_dup.sequence_number == 60);
+assert(C_dup.streaming.unique_sequences == 1);
+
+% ---------------------------------------------------------------------
 % 13. Faz 5: tekrarlı loopback + rastgele payload
 % ---------------------------------------------------------------------
 % Her trial ayri TX/RX; varsayilan WAV artefaktlarini degistirdigi icin
@@ -574,6 +749,10 @@ assert(strcmp(res_lbr.dfa_status, 'ACCEPT'));
 assert(numel(res_lbr.dfa_reasons) == 3);
 assert(res_lbr.capture_ok_count == 3);
 assert(res_lbr.capture_fail_count == 0);
+assert(res_lbr.auth_ok_count == 3);
+assert(res_lbr.mac_match_count == 3);
+assert(res_lbr.replay_count == 0);
+assert(isequal(res_lbr.sequence_numbers, [0 1 2]));
 assert(res_lbr.capture_ok);
 assert(abs(res_lbr.success_rate - 1) < 1e-9);
 assert(strcmp(res_lbr.status, 'ACCEPT'));
@@ -584,6 +763,9 @@ for k = 1:3
   assert(numel(res_lbr.trials(k).payload_hex) == 8);
   assert(strcmp(res_lbr.trials(k).status, 'ACCEPT'));
   assert(strcmp(res_lbr.trials(k).payload_mode, 'random'));
+  assert(res_lbr.trials(k).auth_ok);
+  assert(res_lbr.trials(k).mac_match);
+  assert(res_lbr.trials(k).sequence_number == k - 1);
   assert(res_lbr.trials(k).capture_ok);
   assert(res_lbr.trials(k).capture.ok);
   assert(res_lbr.trials(k).capture.peak > 0);
@@ -596,6 +778,9 @@ assert(R_lbr.repeat == 3);
 assert(R_lbr.accepted_count == 3);
 assert(R_lbr.dfa_accepted_count == 3);
 assert(strcmp(R_lbr.dfa_status, 'ACCEPT'));
+assert(R_lbr.auth_ok_count == 3);
+assert(R_lbr.mac_match_count == 3);
+assert(R_lbr.replay_count == 0);
 assert(numel(R_lbr.dfa_reasons) == 3);
 assert(R_lbr.capture_ok_count == 3);
 assert(R_lbr.capture_fail_count == 0);
@@ -712,6 +897,13 @@ printf(' channel=%s | custom=%s | mc_detect=%.2f/%.2f | crc8=%d\n', ...
 printf(' frame=%s (payload=%s, integ=%d) | tampered=%s | format=%s\n', ...
        rpt_f.status, rpt_f.payload_hex, rpt_f.integrity_ok, ...
        rpt_t.status, rpt_b2.status);
+printf(' auth: mac=%d auth=%d seq=%d | wrong-key=%s/%d | replay=%s/%d\n', ...
+       rpt_f.mac_match, rpt_f.auth_ok, rpt_f.sequence_number, ...
+       rpt_wrong.status, any(strncmp(rpt_wrong.alarms, 'auth_failed', 11)), ...
+       rpt_ar2.status, rpt_ar2.replay.detected);
+printf(' stream: lines=%d seq=%d/%d dedupe_lines=%d jsonl=%d\n', ...
+       numel(st_lines), C_st1.sequence_number, C_st2.sequence_number, ...
+       numel(st_dup_lines), numel(st_file_lines));
 printf(' sync: capture=%d/%d | lock_found=%d | preamble=%s\n', ...
        n_capture, numel(delay_grid), rpt_f.sync.found, ...
        cfg_f.frames.preamble_pattern);

@@ -59,6 +59,18 @@ function [res, report, info] = loopback_test(varargin)
 %     verilerek clip gate kapatilabilir.
 %     Canli tekrarlarda tek audiorecorder yeniden kullanilir ve ilk kayittan
 %     once cfg.loopback.recorder_warmup_sec kadar isinma yapilir.
+%     Cihaz/amplifikator acilisindaki dusuk seviye veya tek seferlik sembol
+%     kaybi/parazit nedeniyle olusan cerceve hatasi icin canli modda
+%     cfg.loopback.live_retry_count kadar sinirli retry yapilir. Her deneme
+%     ayni min_peak/clip gate'ine tabidir; raporda live_attempts,
+%     capture_initial, dfa_initial ve ilk deneme WAV'i (_attemptNN) saklanir.
+%
+%   Cerceve yeniden senkronizasyonu:
+%     Alici, START sonrasi tek bir sahte burst (or. sembol gecisinde olusan
+%     kisa parazit ton) nedeniyle cerceveyi kaydirabilir. dfa_engine, tek
+%     ekstra burst'lu pencereyi CRC-8 ile dogrular; yalnizca tam veri +
+%     CRC + END tutan benzersiz aday kabul edilir. Rapor trial.resync
+%     alaninda applied/skipped_symbol/candidate_count tasir.
 %
 %   Ciktilar:
 %     out/loopback/loopback_report.json      ozet telemetri (repeat ozeti)
@@ -158,6 +170,7 @@ function [res, report, info] = loopback_test(varargin)
     live_rec = prepare_live_recorder(cfg, opts);
   end
 
+  next_seq = 0;   % her TX denemesinde monoton artan SEQ_NUM
   for k = 1:ntrials
     trial_opts = opts;
     if ntrials > 1 && strcmp(mode, 'sim')
@@ -174,28 +187,100 @@ function [res, report, info] = loopback_test(varargin)
       trial_cfg.loopback.engine_json = add_suffix(cfg.loopback.engine_json, suffix);
     end
 
-    [y, meta_tx, lead_sec, ch_meta, trial_mode, fallback_from, fallback_reason] = ...
-        run_mode(trial_cfg, trial_opts, mode, live_rec);
-
-    % Kayit sagligi: cok dusuk seviyeli RX'i ACCEPT sayma.
-    capture = evaluate_capture(y, cfg);
-
-    % ---------------------------------------------------------------
-    % Ortak alici hatti: tepe sinirlama -> dsp_frontend -> dfa_engine
-    % ---------------------------------------------------------------
-    peak = max(abs(y));
-    if peak > cfg.tx.peak_limit
-      y = y * (cfg.tx.peak_limit / peak);
+    % Cihaz/amplifikator acilisindaki dusuk seviye veya tek seferlik sembol
+    % kaybi/parazit nedeniyle olusan cerceve hatasi icin canli modda sinirli
+    % retry. Her deneme capture gate'ine tabidir; ilk denemenin telemetrisi
+    % raporda ayrica saklanir.
+    max_attempts = 1;
+    if strcmp(mode, 'live')
+      retry_count = 0;
+      if isfield(cfg.loopback, 'live_retry_count')
+        retry_count = max(0, double(cfg.loopback.live_retry_count));
+      elseif isfield(cfg.loopback, 'capture_retry_count')
+        retry_count = max(0, double(cfg.loopback.capture_retry_count));
+      end
+      max_attempts = 1 + retry_count;
     end
-    audiowrite(trial_cfg.loopback.wav_rx, y, cfg.fs);
 
-    [sym, trial_info] = dsp_frontend(y, trial_cfg);
-    [trial_report, ~] = dfa_engine(sym, trial_cfg, trial_info, ...
-                                   trial_cfg.loopback.engine_json);
+    live_attempt = 0;
+    initial_capture = [];
+    initial_report = [];
+    while true
+      live_attempt = live_attempt + 1;
+      trial_cfg.frames.seq_num = next_seq;
+      next_seq = mod(next_seq + 1, 256);
+
+      [y, meta_tx, lead_sec, ch_meta, trial_mode, fallback_from, fallback_reason] = ...
+          run_mode(trial_cfg, trial_opts, mode, live_rec);
+
+      % Kayit sagligi: cok dusuk seviyeli RX'i ACCEPT sayma.
+      capture = evaluate_capture(y, cfg);
+      if isempty(initial_capture)
+        initial_capture = capture;   % ilk denemenin capture telemetrisi
+      end
+
+      % ---------------------------------------------------------------
+      % Ortak alici hatti: tepe sinirlama -> dsp_frontend -> dfa_engine
+      % ---------------------------------------------------------------
+      peak = max(abs(y));
+      if peak > cfg.tx.peak_limit
+        y = y * (cfg.tx.peak_limit / peak);
+      end
+
+      [sym, trial_info] = dsp_frontend(y, trial_cfg);
+
+      [trial_report, ~] = dfa_engine(sym, trial_cfg, trial_info, ...
+                                     trial_cfg.loopback.engine_json);
+      if isempty(initial_report)
+        initial_report = trial_report;   % ilk denemenin DFA telemetrisi
+      end
+
+      if capture.ok && trial_report.accepted
+        break;
+      end
+      if live_attempt >= max_attempts || ...
+         ~should_retry_live_attempt(capture, trial_report)
+        break;
+      end
+
+      % Basarisiz denemenin RX/live kaydini ve engine raporunu sakla;
+      % sonraki deneme ayni taban dosya yollarini yeniden yazacak.
+      failed_rx = add_suffix(trial_cfg.loopback.wav_rx, ...
+                             sprintf('_attempt%02d', live_attempt));
+      audiowrite(failed_rx, y, cfg.fs);
+      failed_engine = add_suffix(trial_cfg.loopback.engine_json, ...
+                                 sprintf('_attempt%02d', live_attempt));
+      if exist(trial_cfg.loopback.engine_json, 'file') == 2
+        copyfile(trial_cfg.loopback.engine_json, failed_engine);
+      end
+      if exist(trial_cfg.loopback.wav_live, 'file') == 2
+        failed_live = add_suffix(trial_cfg.loopback.wav_live, ...
+                                 sprintf('_attempt%02d', live_attempt));
+        copyfile(trial_cfg.loopback.wav_live, failed_live);
+      end
+      if ~opts.quiet
+        if ~capture.ok
+          retry_reason = capture.reason;
+        elseif isfield(trial_report, 'decision_reason')
+          retry_reason = trial_report.decision_reason;
+        else
+          retry_reason = trial_report.status;
+        end
+        printf('[%02d/%02d] live retry %d/%d: %s\n', ...
+               k, ntrials, live_attempt, max_attempts - 1, retry_reason);
+        fflush(stdout);
+      end
+    end
+
+    audiowrite(trial_cfg.loopback.wav_rx, y, cfg.fs);
 
     trials{k} = make_trial_result(k, trial_mode, trial_cfg, trial_opts, ...
         y, meta_tx, lead_sec, ch_meta, trial_report, trial_info, capture, ...
         fallback_from, fallback_reason);
+    trials{k}.live_attempts = live_attempt;
+    trials{k}.live_failed_attempts = live_attempt - 1;
+    trials{k}.capture_initial = initial_capture;
+    trials{k}.dfa_initial = initial_report;
     report = trial_report;
     info   = trial_info;
 
@@ -204,10 +289,14 @@ function [res, report, info] = loopback_test(varargin)
       if isfield(trial_report, 'sync') && isfield(trial_report.sync, 'found')
         sync_found = trial_report.sync.found;
       end
-      printf('[%02d/%02d] payload=%s status=%s accepted=%d sync=%d peak=%.4f clip=%.3f\n', ...
+      printf('[%02d/%02d] payload=%s status=%s accepted=%d sync=%d peak=%.4f clip=%.3f', ...
              k, ntrials, trial_report.payload_hex, trials{k}.status, ...
              trials{k}.accepted, sync_found, capture.peak, ...
              capture.clip_fraction);
+      if live_attempt > 1
+        printf(' attempts=%d', live_attempt);
+      end
+      printf('\n');
       fflush(stdout);
     end
   end
@@ -425,6 +514,29 @@ function capture = evaluate_capture(y, cfg)
 end
 
 
+function tf = is_retryable_capture(capture)
+% Dusuk seviye/bos kayit cihaz acilisindan kaynaklanabilir; clip gate'i
+% yeniden denemeyle duzelmez, bu nedenle retry kapsamina alinmaz.
+  tf = false;
+  if ~capture.ok
+    tf = strncmp(capture.reason, 'low_rx_peak', 11) || ...
+         strcmp(capture.reason, 'empty_rx');
+  end
+end
+
+
+function tf = should_retry_live_attempt(capture, report)
+% Canli denemede capture saglikliyken DFA reddi tek seferlik sembol
+% kaybi/parazitten kaynaklanabilir. Bir kez daha dene; kalici hata son
+% denemede yine REJECT olarak raporlanir.
+  if ~capture.ok
+    tf = is_retryable_capture(capture);
+    return;
+  end
+  tf = ~logical(report.accepted);
+end
+
+
 function [y, meta_tx, lead_sec, ch_meta, mode_used, ...
           fallback_from, fallback_reason] = run_mode(cfg, opts, mode, live_rec)
 % Secilen modu kos; live basarisizsa (fallback acikken) sim'e dus.
@@ -481,6 +593,18 @@ function r = make_trial_result(k, trial_mode, cfg, opts, y, meta_tx, ...
   end
   r.duration_sec = numel(y) / cfg.fs;
   r.payload_hex  = report.payload_hex;
+  r.sequence_number = field_default(report, 'sequence_number', NaN);
+  r.sequence_hex    = field_default(report, 'sequence_hex', '');
+  r.auth_ok         = logical(field_default(report, 'auth_ok', false));
+  r.mac_match       = logical(field_default(report, 'mac_match', false));
+  r.mac_tag_rx      = field_default(report, 'mac_tag_rx', '');
+  if isfield(report, 'replay')
+    r.replay = report.replay;
+  else
+    r.replay = struct('checked', false, 'detected', false, ...
+                      'last_accepted_seq', NaN, 'window', 0, ...
+                      'delta', NaN, 'reason', '');
+  end
   r.dfa_status   = report.status;
   r.dfa_accepted = report.accepted;
   r.dfa_reason   = report.decision_reason;
@@ -516,6 +640,14 @@ function r = make_trial_result(k, trial_mode, cfg, opts, y, meta_tx, ...
     r.sync = report.sync;
   else
     r.sync = struct('enabled', false);
+  end
+  if isfield(report, 'resync')
+    r.resync = report.resync;
+  else
+    r.resync = struct('applied', false, 'method', ...
+                      'single_burst_removal_crc', 'skipped_symbol', '', ...
+                      'skipped_offset', 0, 'candidate_count', 0, ...
+                      'recovered_sequence', '');
   end
   if isfield(meta_tx, 'symbols')
     r.tx_symbols = meta_tx.symbols;
@@ -569,6 +701,11 @@ function res = aggregate_results(trials, opts, cfg, mode)
   res.dfa_accepted_count = sum(dfa_accepted);
   res.capture_ok_count   = sum(capture_ok);
   res.capture_fail_count = n - res.capture_ok_count;
+  res.live_attempts      = [trials.live_attempts];
+  res.live_retry_count   = sum(res.live_attempts > 1);
+  res.capture_attempts   = res.live_attempts;   % geriye donuk alan adi
+  res.capture_retry_count = res.live_retry_count;
+  res.resync_count       = sum(arrayfun(@(t) logical(t.resync.applied), trials));
   res.success_rate       = res.accepted_count / n;
   if res.dfa_accepted_count == n
     res.dfa_status = 'ACCEPT';
@@ -606,6 +743,10 @@ function res = aggregate_results(trials, opts, cfg, mode)
   res.max_clip_fraction = cfg.loopback.max_clip_fraction;
   res.integrity_ok = all(integrity);
   res.crc8_match   = all(crc_ok);
+  res.auth_ok_count = sum([trials.auth_ok]);
+  res.mac_match_count = sum([trials.mac_match]);
+  res.replay_count = sum(arrayfun(@(t) logical(t.replay.detected), trials));
+  res.sequence_numbers = [trials.sequence_number];
   res.alarm_count  = sum([trials.alarm_count]);
   if res.accepted && res.integrity_ok
     res.threat_level = 'authorized';
@@ -714,6 +855,22 @@ function print_trials_summary(res)
          res.capture_ok_count, res.repeat, ...
          min(res.capture_peaks), max(res.capture_peaks), ...
          res.capture_clip_max, res.max_clip_fraction);
+  if isfield(res, 'live_retry_count') && res.live_retry_count > 0
+    capture_retries = 0;
+    dfa_retries = 0;
+    for k = 1:res.repeat
+      if res.trials(k).live_attempts > 1
+        if isfield(res.trials(k), 'capture_initial') && ...
+           ~res.trials(k).capture_initial.ok
+          capture_retries = capture_retries + 1;
+        else
+          dfa_retries = dfa_retries + 1;
+        end
+      end
+    end
+    printf(' Retry       : %d/%d trial(s) yeniden denendi (capture=%d, dfa=%d; gate korunuyor)\n', ...
+           res.live_retry_count, res.repeat, capture_retries, dfa_retries);
+  end
   if res.capture_clipped
     if res.capture_clip_fail_count > 0
       printf('               SATURATION: %d/%d trial clip gate''ini asti (max %.3f > %.3f)\n', ...
@@ -727,6 +884,10 @@ function print_trials_summary(res)
          field_default(res, 'dfa_status', res.status), ...
          res.dfa_accepted_count, res.repeat, ...
          res.integrity_ok, res.crc8_match, res.alarm_count);
+  if isfield(res, 'resync_count') && res.resync_count > 0
+    printf(' Resync      : %d/%d trial CRC-8 ile tek-sahte-burst atlanarak duzeltildi\n', ...
+           res.resync_count, res.repeat);
+  end
   if isfield(res, 'sync') && isfield(res.sync, 'enabled') && res.sync.enabled
     printf(' SYNC        : found=%d/%d aligned=%d/%d\n', ...
            res.sync.found_count, res.sync.attempts, ...

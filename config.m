@@ -16,11 +16,17 @@ function cfg = config(profile, sequence, mode)
 %
 %   mode = 'frame' (veya 'payload') secildiginde cfg.frames.enabled=true olur,
 %   fiziksel alfabe 20 tona genisletilir ([P Q] preamble + START + 16 veri
-%   + END) ve DFA lineer bir payload/CRC zincirine donusur. Varsayilan (bos)
-%   modda eski komut protokolu (SABE) davranisi aynen korunur.
+%   + END) ve DFA lineer bir SEQ/PAYLOAD/MAC/CRC zincirine donusur. Varsayilan
+%   (bos) modda eski komut protokolu (SABE) davranisi aynen korunur.
 %
 %   Not: Bu proje yalnizca yetkili laboratuvar / egitim ortamlarinda
 %   akustik kanal analizi icin tasarlanmistir.
+
+  persistent replay_session_counter
+  if isempty(replay_session_counter)
+    replay_session_counter = 0;
+  end
+  replay_session_counter = replay_session_counter + 1;
 
   if nargin < 1 || isempty(profile)
     profile = 'audible';
@@ -37,8 +43,25 @@ function cfg = config(profile, sequence, mode)
   % 1. Temel proje ve ornekleme bilgileri
   % ---------------------------------------------------------------------
   cfg.project = 'acoustic-dfa-engine';
-  cfg.version = '1.5.0';
+  cfg.version = '1.6.0';
   cfg.fs      = 44100;          % Ornekleme frekansi [Hz]
+
+  % ---------------------------------------------------------------------
+  % 1b. Faz 6: kimlik dogrulama / anti-replay varsayilanlari
+  % ---------------------------------------------------------------------
+  % NOT: Bu anahtar yalnizca egitim ve regresyon testleri icindir. Saha
+  % kullaniminda psk_hex mutlaka degistirilmeli ve guvenli saklanmalidir.
+  cfg.security.psk_hex = ...
+      '00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF';
+  cfg.security.mac_bytes            = 2;   % MAC_TAG uzunlugu (bayt)
+  cfg.security.anti_replay_enabled  = true;
+  cfg.security.anti_replay_window   = 64;  % 1..255 arasi sira penceresi
+
+  % Ust seviye kisayollar (eski/kolay erisim icin ayni degerler)
+  cfg.psk_hex            = cfg.security.psk_hex;
+  cfg.anti_replay_window = cfg.security.anti_replay_window;
+  cfg.defaults.psk_hex            = cfg.security.psk_hex;
+  cfg.defaults.anti_replay_window = cfg.security.anti_replay_window;
 
   % Analiz penceresi: fs / 30 = 1470 ornek -> 30 Hz FFT bin araligi.
   % Bu cozunurluk, 300 Hz aralikli MFSK tonlarini rahatca ayirir.
@@ -271,20 +294,43 @@ function cfg = config(profile, sequence, mode)
   cfg.demo.frame_payload_bytes    = uint8([222 173 190 239]);
 
   % ---------------------------------------------------------------------
-  % 11. Faz 1: Gercek over-the-air payload cercevesi (gomulu CRC-8)
+  % 11. Faz 1/2/6: Gercek over-the-air payload cercevesi
   % ---------------------------------------------------------------------
   % 16-ary (nibble) veri alfabesi + ayri START/END kontrol tonlari.
-  % Cerceve: [START] + [PAYLOAD (2N veri sembolu)] + [CRC8 (2 sembol)] + [END]
-  % Faz 2: cercevenin basina Barker-benzeri [P Q P] preamble dizisi eklenir.
+  % v1.6.0 Cerceve:
+  %   [PREAMBLE] + [START] + [SEQ_NUM (2)] + [PAYLOAD (2N)]
+  %              + [MAC_TAG (2M)] + [CRC8 (2)] + [END]
+  % Faz 2 preamble: [P Q P]; Faz 6 MAC: HMAC-SHA256 ilk M bayti.
   frames = struct();
   frames.enabled         = frame_mode;
   frames.payload_bytes   = 4;                    % sabit payload uzunlugu (bayt)
   frames.bits_per_symbol = 4;                    % nibble -> 16-ary MFSK
+  frames.sequence_bytes  = 1;                    % SEQ_NUM (1 bayt, 2 sembol)
+  frames.mac_bytes       = cfg.security.mac_bytes; % MAC_TAG (2 bayt, 4 sembol)
   frames.crc_bits        = 8;
   frames.crc_symbols     = 2;                    % 8 bit / 4 bit = 2 sembol
   frames.start_symbol    = 'S';                  % kontrol tonu (veri degil)
   frames.end_symbol      = 'Z';                  % kontrol tonu (veri degil)
   frames.data_symbols    = '0123456789ABCDEF';   % 16 veri sembolu (nibble)
+
+  % Faz 6: TX varsayilanlari + alici anti-replay politikasi
+  frames.seq_num             = 0;
+  frames.psk_hex             = cfg.security.psk_hex;
+  frames.anti_replay_enabled = cfg.security.anti_replay_enabled;
+  frames.anti_replay_window  = cfg.security.anti_replay_window;
+  frames.anti_replay_id      = sprintf('%s-session-%d', cfg.profile, ...
+                                        replay_session_counter);
+
+  if frames.sequence_bytes ~= 1
+    error('config:frames', 'sequence_bytes simdilik yalnizca 1 olabilir.');
+  end
+  if frames.mac_bytes < 1 || frames.mac_bytes > 32
+    error('config:frames', 'mac_bytes 1..32 araliginda olmali.');
+  end
+  if frames.anti_replay_window < 1 || frames.anti_replay_window > 255 || ...
+     frames.anti_replay_window ~= floor(frames.anti_replay_window)
+    error('config:frames', 'anti_replay_window 1..255 arasi tam sayi olmali.');
+  end
 
   % Faz 2: senkronizasyon preamble'i (Barker-benzeri, simetrik 'PQP').
   frames.preamble_symbols = 'PQ';
@@ -345,23 +391,34 @@ function cfg = config(profile, sequence, mode)
     cfg.rx.min_peak_fraction = 0.30;
     cfg.rx.adaptive_floor    = false;
 
-    % Lineer cerceve DFA'si: q0 -> q_start -> payload_1..P -> crc_1..C -> q_accept
+    % Lineer cerceve DFA'si:
+    % q0 -> q_start -> q_seq_1..S -> payload_1..P -> mac_1..M -> crc_1..C -> q_accept
+    S = cfg.frames.sequence_bytes * (8 / cfg.frames.bits_per_symbol);
     P = cfg.frames.payload_bytes * (8 / cfg.frames.bits_per_symbol);
+    M = cfg.frames.mac_bytes * (8 / cfg.frames.bits_per_symbol);
     C = cfg.frames.crc_symbols;
-    ntrans  = 1 + P + C + 1;      % START + payload + CRC + END
-    nstates = ntrans + 1;         % + baslangic (idle) durumu
+    ntrans  = 1 + S + P + M + C + 1; % START + SEQ + payload + MAC + CRC + END
+    nstates = ntrans + 1;            % + baslangic (idle) durumu
 
     names  = cell(1, nstates);
     labels = cell(1, nstates);
     names{1}  = 'q0_idle'; labels{1} = 'q0';
     names{2}  = 'q_start'; labels{2} = 'S';
+    for i = 1:S
+      names{2+i}  = sprintf('q_seq_%d', i);
+      labels{2+i} = sprintf('Q%d', i);
+    end
     for i = 1:P
-      names{2+i}  = sprintf('q_payload_%d', i);
-      labels{2+i} = sprintf('P%d', i);
+      names{2+S+i}  = sprintf('q_payload_%d', i);
+      labels{2+S+i} = sprintf('P%d', i);
+    end
+    for i = 1:M
+      names{2+S+P+i}  = sprintf('q_mac_%d', i);
+      labels{2+S+P+i} = sprintf('M%d', i);
     end
     for i = 1:C
-      names{2+P+i}  = sprintf('q_crc_%d', i);
-      labels{2+P+i} = sprintf('C%d', i);
+      names{2+S+P+M+i}  = sprintf('q_crc_%d', i);
+      labels{2+S+P+M+i} = sprintf('C%d', i);
     end
     names{end}  = 'q_accept';
     labels{end} = 'qA';
@@ -379,8 +436,8 @@ function cfg = config(profile, sequence, mode)
 
     cfg.protocol.sequence    = '';
     cfg.protocol.description = sprintf( ...
-        'Cerceve protokolu: [%s] + [%c] + PAYLOAD(%d sembol) + CRC8(%d sembol) + [%c]', ...
-        cfg.frames.preamble_pattern, cfg.frames.start_symbol, P, C, ...
+        'Cerceve protokolu: [%s] + [%c] + SEQ(%d sembol) + PAYLOAD(%d sembol) + MAC(%d sembol) + CRC8(%d sembol) + [%c]', ...
+        cfg.frames.preamble_pattern, cfg.frames.start_symbol, S, P, M, C, ...
         cfg.frames.end_symbol);
   else
     cfg.dfa.mode = 'command';
@@ -393,7 +450,7 @@ function cfg = config(profile, sequence, mode)
   % 'sim' modu deterministik (CI dostu); 'live' modu mikrofon/hoparlor
   % gerektirir ve basarisiz olursa sim'e duser.
   cfg.loopback.mode         = 'sim';   % 'sim' | 'file' | 'live'
-  cfg.loopback.duration_sec = 4.0;     % canli kayit suresi [s]
+  cfg.loopback.duration_sec = 6.0;     % canli kayit suresi [s] (v1.6 cerceve ~3.82 s)
   cfg.loopback.lead_min_sec = 0.0;     % sim: rastgele on gecikme alt siniri
   cfg.loopback.lead_max_sec = 2.0;     % sim: rastgele on gecikme ust siniri
   cfg.loopback.snr_db        = 8;      % sim: AWGN SNR
@@ -402,6 +459,7 @@ function cfg = config(profile, sequence, mode)
   cfg.loopback.seed         = 7331;    % sim: deterministik gecikme/tohum
   cfg.loopback.play_lead_sec = 0.5;    % live: kayit basladiktan sonra TX [s]
   cfg.loopback.recorder_warmup_sec = 0.5; % live: ilk kayit oncesi isinma [s]
+  cfg.loopback.live_retry_count = 1;   % live: gecici low RX / cerceve hatasinda ek deneme
   cfg.loopback.live_min_peak = 0.02;   % loopback: min RX tepe genligi (tum modlar)
   cfg.loopback.clip_level   = 0.999;   % loopback: clip sayilan mutlak ornek seviyesi
   cfg.loopback.clip_warn_fraction = 0.01; % loopback: uyari icin clip orani esigi
@@ -421,5 +479,15 @@ function cfg = config(profile, sequence, mode)
                                        'noise_profile.json');
   cfg.loopback.calib_overrides = fullfile(cfg.loopback.output_dir, ...
                                        'calibration_overrides.m');
+
+  % ---------------------------------------------------------------------
+  % 13. Faz 6: kayan pencere / streaming dinleyici varsayilanlari
+  % ---------------------------------------------------------------------
+  % Bir cerceve ~3.8 s surer (lead + 21 sembol + trail). Pencere en az bir
+  % tam cerceveyi kapsamalidir; hop ise yeni pencere sıklığını belirler.
+  cfg.stream.window_sec  = 5.0;
+  cfg.stream.hop_sec     = 0.5;
+  cfg.stream.max_packets = 0;      % 0 = sinirsiz
+  cfg.stream.jsonl_out   = '';     % bos = yalnizca stdout
 end
 

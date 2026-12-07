@@ -67,11 +67,29 @@ function [json_line, telemetry, report, info] = cli_listen(varargin)
     end
     cfg = config(opts.profile, '', 'frame');
     cfg.plot.enabled = false;
-    if isempty(opts.duration)
+
+    if strcmpi(opts.mode, 'stream')
+      opts.stream = true;
+      opts.mode   = 'auto';
+    end
+    if opts.stream
+      if isempty(opts.window_sec),  opts.window_sec = cfg.stream.window_sec; end
+      if isempty(opts.hop_sec),     opts.hop_sec = cfg.stream.hop_sec; end
+      if isempty(opts.max_packets), opts.max_packets = cfg.stream.max_packets; end
+      if isempty(opts.jsonl_out),   opts.jsonl_out = cfg.stream.jsonl_out; end
+      if ~opts.duration_set
+        opts.duration = 0;   % canli stream varsayilan olarak sinirsiz
+      end
+    elseif isempty(opts.duration)
       opts.duration = cfg.loopback.duration_sec;
     end
 
     mode = resolve_mode(opts);
+    if opts.stream
+      [json_line, telemetry, report, info] = stream_listen(cfg, opts, mode);
+      return;
+    end
+
     [y, meta] = acquire_signal(cfg, opts, mode);
     [sym, info] = dsp_frontend(y, cfg);
     [report, ~] = dfa_engine(sym, cfg, info, opts.report_out);
@@ -82,7 +100,11 @@ function [json_line, telemetry, report, info] = cli_listen(varargin)
   catch err
     telemetry = error_telemetry(cfg, opts, mode, err);
     json_line = jsonencode(telemetry);
-    emit_json(json_line, opts.json_out);
+    if opts.stream && ~isempty(opts.jsonl_out)
+      emit_jsonl(json_line, opts.jsonl_out, false);
+    else
+      emit_json(json_line, opts.json_out);
+    end
     report = [];
     info = [];
     if opts.fail_on_error
@@ -156,6 +178,264 @@ function [y, meta] = acquire_signal(cfg, opts, mode)
   meta.duration_sec = numel(y) / cfg.fs;
 end
 
+% =======================================================================
+% Faz 6: kayan pencere / JSONL streaming
+% =======================================================================
+function [json_text, telemetry, last_report, last_info] = stream_listen(cfg, opts, mode)
+% STREAM_LISTEN - Kesintisiz/kayan pencere dinleme ve JSONL emit.
+%
+%   file modunda WAV sonuna kadar, live modunda duration/max_packets
+%   sinirina kadar calisir. Ayni seq_num yalnizca bir kez emit edilir.
+  telemetry   = [];
+  last_report = [];
+  last_info   = [];
+  lines       = {};
+  seen_seq    = [];
+
+  win = max(1, round(opts.window_sec * cfg.fs));
+  hop = max(1, round(opts.hop_sec * cfg.fs));
+  if opts.hop_sec > opts.window_sec
+    error('cli_listen:stream', 'hop_sec window_sec''den buyuk olamaz.');
+  end
+
+  fid = open_jsonl(opts.jsonl_out);
+  try
+    switch mode
+      case 'file'
+        [y, meta] = acquire_signal(cfg, opts, 'file');
+        ends = stream_window_ends(numel(y), win, hop);
+        for i = 1:numel(ends)
+          last = ends(i);
+          first = max(1, last - win + 1);
+          [emit, t, last_report, last_info, seen_seq] = ...
+              process_stream_window(y(first:last), cfg, opts, 'file', ...
+                                    meta, i, win, hop, seen_seq, 0);
+          if emit
+            line = jsonencode(t);
+            emit_json_line(line, opts.jsonl_out, fid);
+            lines{end+1} = line; %#ok<AGROW>
+            telemetry = append_telemetry(telemetry, t);
+          end
+          if opts.max_packets > 0 && numel(seen_seq) >= opts.max_packets
+            break;
+          end
+        end
+
+      case 'live'
+        if exist('audiorecorder', 'file') ~= 2
+          error('cli_listen:audio', 'audiorecorder bulunamadi (stream/live).');
+        end
+        rec = audiorecorder(cfg.fs, 16, 1);
+        started = tic;
+        read_n  = 0;
+        ring    = zeros(0, 1);
+        ring_cap = 2 * win;
+        last_process = -inf;
+        i = 0;
+        last_y = [];
+        try
+          record(rec);   % non-blocking: stop(rec) gelene kadar kaydet
+          while true
+            pause(min(max(opts.hop_sec, 0.05), 0.25));
+            data = double(getaudiodata(rec));
+            data = data(:);
+            last_y = data;
+            if numel(data) > read_n
+              new = data(read_n+1:end);
+              read_n = numel(data);
+              ring = [ring; new]; %#ok<AGROW>
+              if numel(ring) > ring_cap
+                ring = ring(end-ring_cap+1:end);
+              end
+            end
+
+            elapsed = toc(started);
+            if numel(ring) >= win && (elapsed - last_process) >= opts.hop_sec
+              last_process = elapsed;
+              i = i + 1;
+              meta = struct('source', 'microphone', ...
+                            'input_sample_rate_hz', cfg.fs, ...
+                            'resampled', false, ...
+                            'duration_sec', numel(ring) / cfg.fs);
+              [emit, t, last_report, last_info, seen_seq] = ...
+                  process_stream_window(ring(end-win+1:end), cfg, opts, ...
+                                        'live', meta, i, win, hop, ...
+                                        seen_seq, elapsed);
+              if emit
+                line = jsonencode(t);
+                emit_json_line(line, opts.jsonl_out, fid);
+                lines{end+1} = line; %#ok<AGROW>
+                telemetry = append_telemetry(telemetry, t);
+              end
+            end
+
+            if opts.max_packets > 0 && numel(seen_seq) >= opts.max_packets
+              break;
+            end
+            if opts.duration > 0 && elapsed >= opts.duration
+              break;
+            end
+          end
+          stop(rec);
+        catch err
+          try
+            stop(rec);
+          catch
+          end
+          rethrow(err);
+        end
+
+        if ~isempty(opts.wav_out) && ~isempty(last_y)
+          out_dir = fileparts(opts.wav_out);
+          if ~isempty(out_dir) && ~exist(out_dir, 'dir')
+            mkdir(out_dir);
+          end
+          audiowrite(opts.wav_out, last_y, cfg.fs);
+        end
+
+      otherwise
+        error('cli_listen:mode', 'Stream modu file veya live olmali.');
+    end
+
+    if ~isempty(opts.report_out) && ~isempty(last_report)
+      write_json_file(opts.report_out, jsonencode(last_report));
+    end
+  catch err
+    close_jsonl(fid);
+    rethrow(err);
+  end
+  close_jsonl(fid);
+
+  if isempty(lines)
+    json_text = '';
+  else
+    json_text = strjoin(lines, sprintf('\n'));
+  end
+end
+
+function ends = stream_window_ends(n, win, hop)
+% Dosya akisinda pencere bitis orneklerini uretir (son kuyruk dahil).
+  if n <= win
+    ends = n;
+    return;
+  end
+  ends = win:hop:n;
+  if isempty(ends) || ends(end) ~= n
+    ends(end+1) = n;
+  end
+end
+
+
+function [emit, t, report, info, seen_seq] = process_stream_window( ...
+    y, cfg, opts, source_mode, meta, window_index, win, hop, seen_seq, elapsed)
+% Tek kayan pencereyi alici hattindan gecirir; benzersiz kabulu emit eder.
+  emit   = false;
+  t      = [];
+  report = [];
+  info   = [];
+  if isempty(y)
+    return;
+  end
+
+  [sym, info] = dsp_frontend(y, cfg);
+  [report, ~] = dfa_engine(sym, cfg, info);
+
+  if ~report.accepted || ~isfinite(report.sequence_number)
+    return;
+  end
+  seq = double(report.sequence_number);
+  if any(seen_seq == seq)
+    return;
+  end
+  seen_seq(end+1) = seq;
+
+  t = build_telemetry(cfg, opts, 'stream', meta, report, info);
+  t.mode      = 'stream';
+  t.streaming = struct('enabled', true, ...
+                       'source_mode', source_mode, ...
+                       'window_index', window_index, ...
+                       'window_sec', win / cfg.fs, ...
+                       'hop_sec', hop / cfg.fs, ...
+                       'emitted_index', numel(seen_seq), ...
+                       'elapsed_sec', elapsed, ...
+                       'unique_sequences', numel(seen_seq));
+  emit = true;
+end
+
+function telemetry = append_telemetry(telemetry, t)
+  if isempty(telemetry)
+    telemetry = t;
+  else
+    telemetry(end+1) = t; %#ok<AGROW>
+  end
+end
+
+function fid = open_jsonl(path)
+  fid = -1;
+  if isempty(path)
+    return;
+  end
+  out_dir = fileparts(path);
+  if ~isempty(out_dir) && ~exist(out_dir, 'dir')
+    mkdir(out_dir);
+  end
+  fid = fopen(path, 'w');
+  if fid < 0
+    error('cli_listen:io', 'JSONL dosyasi yazilamadi: %s', path);
+  end
+end
+
+function close_jsonl(fid)
+  if ~isempty(fid) && fid >= 0
+    fclose(fid);
+  end
+end
+
+function emit_json_line(line, path, fid)
+% stdout + opsiyonel JSONL dosyasina tek satir yazar ve flush eder.
+  fprintf('%s\n', line);
+  fflush(stdout);
+  if ~isempty(path) && ~isempty(fid) && fid >= 0
+    fprintf(fid, '%s\n', line);
+    fflush(fid);
+  end
+end
+
+function emit_jsonl(line, path, truncate)
+% Hata yolunda da JSONL dosyasina satir ekler (varsayilan append).
+  fprintf('%s\n', line);
+  fflush(stdout);
+  if isempty(path)
+    return;
+  end
+  out_dir = fileparts(path);
+  if ~isempty(out_dir) && ~exist(out_dir, 'dir')
+    mkdir(out_dir);
+  end
+  if truncate
+    fid = fopen(path, 'w');
+  else
+    fid = fopen(path, 'a');
+  end
+  if fid >= 0
+    fprintf(fid, '%s\n', line);
+    fclose(fid);
+  end
+end
+
+function write_json_file(path, txt)
+  out_dir = fileparts(path);
+  if ~isempty(out_dir) && ~exist(out_dir, 'dir')
+    mkdir(out_dir);
+  end
+  fid = fopen(path, 'w');
+  if fid >= 0
+    fprintf(fid, '%s\n', txt);
+    fclose(fid);
+  end
+end
+
+
 function emit_json(json_line, json_out)
 % Tek satir JSON'u stdout'a basar; istenirse ayni satiri dosyaya yazar.
   fprintf('%s\n', json_line);
@@ -201,6 +481,13 @@ function t = build_telemetry(cfg, opts, mode, meta, report, info)
   t.integrity_ok          = logical(report.integrity_ok);
   t.crc8_match            = logical(report.crc8_match);
   t.payload_hex           = report.payload_hex;
+  t.sequence_number       = field_or(report, 'sequence_number', NaN);
+  t.sequence_hex          = field_or(report, 'sequence_hex', '');
+  t.auth_ok               = logical(field_or(report, 'auth_ok', false));
+  t.mac_match             = logical(field_or(report, 'mac_match', false));
+  t.mac_tag_rx            = field_or(report, 'mac_tag_rx', '');
+  t.mac_tag_computed      = field_or(report, 'mac_tag_computed', '');
+  t.replay                = replay_telemetry(field_or(report, 'replay', struct()));
   t.threat_level          = report.ids.threat_level;
   t.alarm_count           = report.alarm_count;
   t.decision_reason       = report.decision_reason;
@@ -214,6 +501,22 @@ function t = build_telemetry(cfg, opts, mode, meta, report, info)
   if ~isempty(opts.json_out)
     t.json_out = opts.json_out;
   end
+end
+
+function r = replay_telemetry(src)
+% Anti-replay telemetrisini sabit semali hale getirir.
+  r = struct('checked', false, 'detected', false, ...
+             'last_accepted_seq', NaN, 'window', 0, ...
+             'delta', NaN, 'reason', '');
+  if ~isstruct(src)
+    return;
+  end
+  r.checked           = logical(field_or(src, 'checked', false));
+  r.detected          = logical(field_or(src, 'detected', false));
+  r.last_accepted_seq = field_or(src, 'last_accepted_seq', NaN);
+  r.window            = field_or(src, 'window', 0);
+  r.delta             = field_or(src, 'delta', NaN);
+  r.reason            = field_or(src, 'reason', '');
 end
 
 function d = detection_telemetry(cfg, report)
@@ -310,6 +613,14 @@ function t = error_telemetry(cfg, opts, mode, err)
   t.integrity_ok          = false;
   t.crc8_match            = false;
   t.payload_hex           = '';
+  t.sequence_number       = NaN;
+  t.sequence_hex          = '';
+  t.auth_ok               = false;
+  t.mac_match             = false;
+  t.mac_tag_rx            = '';
+  t.mac_tag_computed      = '';
+  t.replay                = replay_telemetry(struct());
+  t.stream                = logical(opts.stream);
   t.threat_level          = 'unknown';
   t.alarm_count           = 0;
   t.decision_reason       = '';
@@ -332,8 +643,11 @@ end
 % =======================================================================
 function opts = default_options()
   opts = struct('mode', 'auto', 'profile', '', 'input', '', ...
-                'duration', [], 'json_out', '', 'wav_out', '', ...
-                'report_out', '', 'fail_on_error', false);
+                'duration', [], 'duration_set', false, ...
+                'json_out', '', 'wav_out', '', 'report_out', '', ...
+                'fail_on_error', false, 'stream', false, ...
+                'window_sec', [], 'hop_sec', [], 'max_packets', [], ...
+                'jsonl_out', '');
 end
 
 function opts = parse_options(opts, varargin)
@@ -349,11 +663,16 @@ function opts = parse_options(opts, varargin)
       case 'mode',          opts.mode = lower(char(val));
       case 'profile',       opts.profile = char(val);
       case 'input',         opts.input = char(val);
-      case 'duration',      opts.duration = double(val);
+      case 'duration',      opts.duration = double(val); opts.duration_set = true;
       case 'json_out',      opts.json_out = char(val);
       case 'wav_out',       opts.wav_out = char(val);
       case 'report_out',    opts.report_out = char(val);
       case 'fail_on_error', opts.fail_on_error = logical(val);
+      case 'stream',        opts.stream = logical(val);
+      case 'window_sec',    opts.window_sec = double(val);
+      case 'hop_sec',       opts.hop_sec = double(val);
+      case 'max_packets',   opts.max_packets = double(val);
+      case 'jsonl_out',     opts.jsonl_out = char(val);
       otherwise
         error('cli_listen:opt', 'Bilinmeyen secenek: %s', name);
     end

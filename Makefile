@@ -11,20 +11,27 @@
 #   make calib-live : mikrofonla gurultu kaydi + kalibrasyon
 #   make listen     : Faz 4 WAV'i dinle, stdout'a tek satir JSON bas
 #   make listen-live: Faz 4 canli mikrofon kaydi, tek satir JSON
+#   make listen-stream      : Faz 6 WAV'i kayan pencere/JSONL modunda dinle
+#   make listen-stream-live : Faz 6 kesintisiz mikrofon; her benzersiz paket JSONL
 #   make verify     : test + iki profil simulasyonu
 #   make clean      : uretilen out/ alt klasorlerini temizle
 
 OCTAVE ?= octave-cli
 OCTAVE_FLAGS ?= --no-gui
-DURATION ?= 4
+DURATION ?= 6
 PROFILE ?=
 REPEAT ?= 1
 PAYLOAD ?= 0xDEADBEEF
 FALLBACK ?= 1
 MIN_PEAK ?= 0.02
 MAX_CLIP ?= 0.05
+STREAM ?= 0
+STREAM_DURATION ?= 0
+STREAM_WINDOW ?= 5.0
+STREAM_HOP ?= 0.5
+STREAM_MAX ?= 0
 
-.PHONY: test run ultra analysis loopback loopback-live calib calib-live listen listen-live verify clean
+.PHONY: test run ultra analysis loopback loopback-live calib calib-live listen listen-live listen-stream listen-stream-live verify clean
 
 test:
 	cd tests && $(OCTAVE) $(OCTAVE_FLAGS) --eval "run_tests"
@@ -52,12 +59,21 @@ calib-live:
 
 listen:
 	@if [ -z "$(FILE)" ]; then \
-	  echo "kullanim: make listen FILE=yol.wav [PROFILE=ultrasonic]" >&2; exit 2; \
+	  echo "kullanim: make listen FILE=yol.wav [PROFILE=ultrasonic] [STREAM=1]" >&2; exit 2; \
 	fi
-	@$(OCTAVE) $(OCTAVE_FLAGS) --eval "addpath('tools'); cli_listen('input','$(FILE)','profile','$(PROFILE)');"
+	@$(OCTAVE) $(OCTAVE_FLAGS) --eval "addpath('tools'); cli_listen('input','$(FILE)','profile','$(PROFILE)','stream',$(STREAM),'window_sec',$(STREAM_WINDOW),'hop_sec',$(STREAM_HOP),'max_packets',$(STREAM_MAX));"
 
 listen-live:
-	@$(OCTAVE) $(OCTAVE_FLAGS) --eval "addpath('tools'); cli_listen('mode','live','duration',$(DURATION),'profile','$(PROFILE)');"
+	@$(OCTAVE) $(OCTAVE_FLAGS) --eval "addpath('tools'); cli_listen('mode','live','duration',$(DURATION),'profile','$(PROFILE)','stream',$(STREAM),'window_sec',$(STREAM_WINDOW),'hop_sec',$(STREAM_HOP),'max_packets',$(STREAM_MAX));"
+
+listen-stream:
+	@if [ -z "$(FILE)" ]; then \
+	  echo "kullanim: make listen-stream FILE=yol.wav [PROFILE=ultrasonic]" >&2; exit 2; \
+	fi
+	@$(OCTAVE) $(OCTAVE_FLAGS) --eval "addpath('tools'); cli_listen('input','$(FILE)','profile','$(PROFILE)','stream',true,'window_sec',$(STREAM_WINDOW),'hop_sec',$(STREAM_HOP),'max_packets',$(STREAM_MAX));"
+
+listen-stream-live:
+	@$(OCTAVE) $(OCTAVE_FLAGS) --eval "addpath('tools'); cli_listen('mode','live','duration',$(STREAM_DURATION),'profile','$(PROFILE)','stream',true,'window_sec',$(STREAM_WINDOW),'hop_sec',$(STREAM_HOP),'max_packets',$(STREAM_MAX));"
 
 verify: test
 	$(OCTAVE) $(OCTAVE_FLAGS) --eval "main_sim"

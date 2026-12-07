@@ -1,40 +1,51 @@
-function [y, meta] = tx_modulator(symbols, cfg, wav_path)
+function [y, meta] = tx_modulator(symbols, cfg, wav_path, varargin)
 % TX_MODULATOR - Sembol dizisini pencerelenmis MFSK tonlarina cevirir.
 %
 %   [y, meta] = tx_modulator(symbols, cfg)
 %   [y, meta] = tx_modulator(symbols, cfg, wav_path)
+%   [y, meta] = tx_modulator(symbols, cfg, wav_path, 'seq_num', 7)
+%   [y, meta] = tx_modulator(symbols, cfg, 'seq_num', 7, 'psk_hex', '...')
 %
 %   symbols  : 'SABE' gibi karakter dizisi veya {'S','A','B','E'} hucresi
 %              Cerceve modunda (cfg.frames.enabled=true) ise bu arguman ham
 %              payload'dur: bayt vektoru, ASCII metin veya '0x...' hex metni.
 %   cfg      : config() ciktisi
 %   wav_path : opsiyonel .wav cikis yolu ('' ise dosya yazilmaz)
+%   varargin : opsiyonel 'seq_num', 'psk_hex', 'mac_bytes' override'lari
+%              (cerceve modu; frame_encode'a aynen aktarilir)
 %
 %   y        : zaman sinyali (AWGN eklenmis olabilir), N x 1
 %   meta     : sembol konumlari, frekanslar, SNR ve tohum bilgisi
-%              Cerceve modunda meta.frame altinda payload/CRC/kodlama bilgisi
-%              bulunur.
+%              Cerceve modunda meta.frame altinda payload/SEQ/MAC/CRC
+%              kodlama bilgisi bulunur.
 %
 %   Her sembol, kenarlari yumusak (raised-cosine) bir sinus tonudur.
 %   Semboller arasinda guard silence bulunur. AWGN, aktif ton gucune
 %   gore tanimlanir; boylece SNR farkli mesaj uzunluklarinda tutarli olur.
 %   Tepe siniri asilirsa sinyal ve gurultu birlikte olceklenir (SNR korunur).
 %
-%   Cerceve modu (Faz 1 + Faz 2): verilen payload frame_encode ile
-%   [PREAMBLE] + [START] + [PAYLOAD] + [CRC8] + [END] sembol dizisine
-%   kodlanir, sonra bu dizinin tonlari uretilir. CRC-8 hava boslugundan
-%   tasinan gercek veri uzerinden hesaplandigi icin alici tarafinda
-%   butunluk dogrulanabilir; preamble ise rastgele baslangic gecikmesine
-%   karsi senkronizasyon saglar.
+%   Cerceve modu (v1.6.0): verilen payload frame_encode ile
+%   [PREAMBLE] + [START] + [SEQ] + [PAYLOAD] + [MAC_TAG] + [CRC8] + [END]
+%   sembol dizisine kodlanir, sonra bu dizinin tonlari uretilir. MAC_TAG
+%   HMAC-SHA256(PSK, SEQ || PAYLOAD) ilk 2 baytidir; CRC-8 butun govdeyi
+%   korur. Alici tarafinda once CRC, sonra MAC, en son anti-replay kontrolu
+%   yapilir.
 
   if nargin < 3
     wav_path = '';
   end
 
+  % Ucuncu arguman bir secenek adiysa wav yolu yok sayilir.
+  option_names = {'seq_num', 'psk_hex', 'mac_bytes'};
+  if ischar(wav_path) && any(strcmpi(wav_path, option_names))
+    varargin = [{wav_path}, varargin];
+    wav_path = '';
+  end
+
   frame = [];
   if is_frame_mode(cfg)
-    % Ilk arguman ham payload; coding + CRC + preamble burada yapilir.
-    frame = frame_encode(symbols, cfg);
+    % Ilk arguman ham payload; coding + auth + CRC + preamble burada yapilir.
+    frame = frame_encode(symbols, cfg, varargin{:});
     if isfield(frame, 'tx_symbol_string') && ~isempty(frame.tx_symbol_string)
       symbols = frame.tx_symbol_string;
     else
@@ -43,6 +54,10 @@ function [y, meta] = tx_modulator(symbols, cfg, wav_path)
     symbols = upper(char(symbols));
     symbols = symbols(~isspace(symbols));
   else
+    if ~isempty(varargin)
+      error('tx_modulator:opt', ...
+            'seq_num/psk_hex/mac_bytes yalnizca cerceve modunda kullanilir.');
+    end
     if iscellstr(symbols)
       symbols = [symbols{:}];
     end
@@ -151,6 +166,8 @@ function [y, meta] = tx_modulator(symbols, cfg, wav_path)
   if ~isempty(frame)
     meta.mode  = 'frame';
     meta.frame = frame;
+    meta.sequence_number = frame.sequence_number;
+    meta.mac_tag_hex     = frame.mac_tag_hex;
   else
     meta.mode  = 'command';
   end
